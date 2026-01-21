@@ -1648,10 +1648,13 @@ class D2MAllocate final : public impl::D2MAllocateBase<D2MAllocate> {
       } else if (auto op = llvm::dyn_cast<d2m::StreamLayoutOp>(definingOp)) {
         value = op.getInput();
         containsStream = true;
+      } else if (auto op = llvm::dyn_cast<d2m::CompositeViewOp>(definingOp)) {
+        // Only taking the first input just feels wrong.
+        value = op.getCompositeInputs()[0];
       } else {
         TT_assertv(false,
                    "unexpected op '{}' in the def chain for operand '{}'",
-                   op.getOperationName(), asOperand(operand));
+                   definingOp->getName(), asOperand(operand));
       }
 
       definingOp = value.getDefiningOp();
