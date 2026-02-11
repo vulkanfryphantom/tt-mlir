@@ -13,66 +13,79 @@
 #include "mlir/IR/AsmState.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/Casting.h"
+
 #include <tuple>
+
+#define DEBUG_TYPE "D2MElementwiseFusion"
 
 namespace mlir::tt::d2m {
 #define GEN_PASS_DEF_D2MELEMENTWISEFUSION
 #include "ttmlir/Dialect/D2M/Transforms/Passes.h.inc"
 
-static int countBinaryOps(Operation *op) {
-  int count = 0;
+// Check that we're not exceeding physical limit of 32 CBs per d2m.generic
+static bool fitsInL1PostFusion(GenericOp producer, GenericOp consumer) {
 
-  for (Region &region : op->getRegions()) {
-    for (Operation &opInner : region.getOps()) {
-      if (opInner.hasTrait<D2MGenericRegionComputeOpTrait>()) {
-        if (opInner.getNumOperands() == 2) {
-          ++count;
-        }
-      }
-      count += countBinaryOps(&opInner);
-    }
-  }
-  return count;
-}
+  int cbLimit = 32;
 
-static bool fitsInDstPostFusion(GenericOp producer, GenericOp consumer,
-                                OpOperand *use, unsigned dstCapacity) {
-  auto tensorType = mlir::cast<RankedTensorType>(use->get().getType());
+  int cbRemaining = cbLimit;
 
-  auto shape = tensorType.getShape();
-  int blockSize = shape.back();
-  shape = shape.drop_back(1);
-  blockSize *= shape.back();
-
-  if (blockSize > static_cast<int>(dstCapacity)) {
-    blockSize = dstCapacity;
-  }
-
-  int dstTilesRemaining = dstCapacity;
-
-  // Account for number of tiles needed to store input operands after fusion.
-  // -2 accounts for removal of producer init/output operand and consumer
-  // input operand since we're fusing over them.
-  // -1 accounts for the final output tile which is only needed for binary
-  // ops, unaries do everything in place. Will be added back in next part of
-  // check.
+  // Account for number of CBs needed to store input/output operands after
+  // fusion. -2 accounts for removal of producer init (output) operand and
+  // consumer input operand since we're fusing over them.
   int numConsOperands = static_cast<int>(consumer.getNumOperands());
   int numProdOperands = static_cast<int>(producer.getNumOperands());
 
-  dstTilesRemaining -= blockSize * (numConsOperands + numProdOperands - 2 - 1);
+  cbRemaining -= numConsOperands + numProdOperands - 2;
 
-  if (dstTilesRemaining < 0) {
+  if (cbRemaining < 0) {
     return false;
   }
 
-  // Subtract # of intermediate tiles needed
-  dstTilesRemaining -=
-      blockSize * (countBinaryOps(consumer) + countBinaryOps(producer));
+  return true;
+}
 
-  if (dstTilesRemaining < 0) {
+// A fused op with 31 inputs and 1 output (all 16b) can be fully dst fused over
+// sub-blocks of size 1xTile. Hence, if a 16b fused op meets the CB limit, it
+// will automatically meet the dst limit as well (at least for now, when we're
+// forcing sub-blocks of size 1xTile). In the case where one or more operands
+// are >16b, we must be conservative for now and set a limit of 7 inputs (8
+// total operands, including output), as that is the largest number of inputs
+// that we can reduce down with a maximum of 4 DST tiles available. A lot of
+// ways to increase this limit or use the resources more intelligently but we'll
+// save that for later revisions.
+static bool fitsInDstPostFusion(GenericOp producer, GenericOp consumer) {
+  bool has32bit = false;
+
+  Type largestDstType =
+      utils::getRegionLargestDstElemType(producer.getRegion(0));
+  if (largestDstType.getIntOrFloatBitWidth() > 16) {
+    has32bit = true;
+  }
+
+  largestDstType = utils::getRegionLargestDstElemType(consumer.getRegion(0));
+  if (largestDstType.getIntOrFloatBitWidth() > 16) {
+    has32bit = true;
+  }
+
+  if (!has32bit) {
+    return true;
+  }
+
+  int operandLimit32b = 8;
+
+  int operandsRemaining = operandLimit32b;
+
+  // Account for number of CBs needed to store input/output operands after
+  // fusion. -2 accounts for removal of producer init (output) operand and
+  // consumer input operand since we're fusing over them.
+  int numConsOperands = static_cast<int>(consumer.getNumOperands());
+  int numProdOperands = static_cast<int>(producer.getNumOperands());
+
+  operandsRemaining -= numConsOperands + numProdOperands - 2;
+
+  if (operandsRemaining < 0) {
     return false;
   }
 
@@ -118,6 +131,44 @@ static bool isElementwiseFusable(OpOperand *fusionTargetOperand,
     return false;
   }
 
+  // Check that the producer's result is only used by the consumer
+  // Count external users (users outside producer's own regions and outside
+  // consumer's regions).
+  for (auto result : producer->getResults()) {
+    unsigned numExternalUsers = 0;
+    for (auto *user : result.getUsers()) {
+      // Skip users inside the producer's own regions.
+      if (producer.getOperation()->isProperAncestor(user)) {
+        continue;
+      }
+      // Skip users inside the consumer's regions (e.g., remote_load
+      // operations).
+      if (consumer.getOperation()->isProperAncestor(user)) {
+        continue;
+      }
+      numExternalUsers++;
+    }
+    // Producer result should only be used by the consumer.
+    if (numExternalUsers != 1) {
+      return false;
+    }
+    // Verify the single external user is indeed the consumer operation itself.
+    bool foundConsumerAsUser = false;
+    for (auto *user : result.getUsers()) {
+      if (!producer.getOperation()->isProperAncestor(user) &&
+          !consumer.getOperation()->isProperAncestor(user)) {
+        if (user == consumer.getOperation()) {
+          foundConsumerAsUser = true;
+        } else {
+          return false;
+        }
+      }
+    }
+    if (!foundConsumerAsUser) {
+      return false;
+    }
+  }
+
   if (checkConsumer && !isValidElementwiseFusionTarget(consumer)) {
     return false;
   }
@@ -130,8 +181,11 @@ static bool isElementwiseFusable(OpOperand *fusionTargetOperand,
     return false;
   }
 
-  if (!fitsInDstPostFusion(producer, consumer, fusionTargetOperand,
-                           dstCapacity)) {
+  if (!fitsInL1PostFusion(producer, consumer)) {
+    return false;
+  }
+
+  if (!fitsInDstPostFusion(producer, consumer)) {
     return false;
   }
 
@@ -221,7 +275,7 @@ static GenericOp createFusedGeneric(OpOperand *fusedOperand, GenericOp producer,
       consumer.getLoc(), fusedResultTypes, fusedInputs, fusedOutputs,
       consumer.getGrid(), consumer.getBlockFactors(),
       rewriter.getAffineMapArrayAttr(fusedMaps), consumer.getIteratorTypes(),
-      consumer.getThreads(), /*regions=*/1);
+      consumer.getThreads(), consumer.getScratchInputsAttr(), /*regions=*/1);
 
   /////////////////////////////////////////////////////////////////////////////
   // Map the block arguments of the fusedOp
@@ -325,10 +379,25 @@ static GenericOp createFusedGeneric(OpOperand *fusedOperand, GenericOp producer,
   // consumer.
   rewriter.setInsertionPointToEnd(&fusedBlock);
 
-  // Clone producer body (skip explicit d2m.yield if present).
+  // Clone producer body (skip explicit d2m.yield and remote_store to output).
   for (Operation &op : pb) {
     if (isa<YieldOp>(op)) {
       continue;
+    }
+    // Skip remote_store operations that store to the producer's output operand
+    // The producer's output is now an intermediate value, not a real output.
+    if (auto storeOp = dyn_cast<d2m::RemoteStoreOp>(&op)) {
+      Value storeMemref = storeOp.getMemref();
+      // Check if this is storing to the producer's output/init operand.
+      if (storeMemref == producer.getDpsInitOperand(0)->get()) {
+        // The remote_store result is the updated output tensor. In fusion,
+        // we don't actually store the intermediate result. Map the store result
+        // to the tensor value being stored (the computation result).
+        Value tensorBeingStored = storeOp.getLocalBuffer();
+        Value mappedTensor = irMap.lookupOrDefault(tensorBeingStored);
+        irMap.map(storeOp.getResult(), mappedTensor);
+        continue;
+      }
     }
     rewriter.clone(op, irMap);
   }
@@ -349,12 +418,11 @@ static GenericOp createFusedGeneric(OpOperand *fusedOperand, GenericOp producer,
   // operation result or a mapped block argument.
   Value repl = irMap.lookupOrDefault(prodYieldOperand);
 
-  // Map consumer arg corresponding to fused operand number to repl.
-  // If `repl` is a tensor, and consumer block arg is tensor, direct map.
-  // If consumer expects a tensor but repl is produced by inner ops,
-  // ensure we cloned those inner ops already (we did by cloning pb body),
-  // so `repl` dominates this point.
-  irMap.map(cb.getArgument(fusedOperand->getOperandNumber()), repl);
+  // NOTE: We do NOT map the consumer's CB block argument here. The CB block arg
+  // is only used as a parameter to remote_load operations. We will handle the
+  // remote_load specially below (skip it and map its result to repl).
+  // Storing repl for later use when we skip the consumer's remote_load:
+  Value producerYieldedValue = repl;
 
   // Clone remaining consumer body ops (except terminator). Treat nested
   // operations opaquely; cloning preserves dominance as long as operands
@@ -427,6 +495,18 @@ static GenericOp createFusedGeneric(OpOperand *fusedOperand, GenericOp producer,
       Value cbOperand = irMap.lookupOrDefault(waitOp.getCb());
       if (cbOperand && !mlir::isa<BlockArgument>(cbOperand)) {
         irMap.map(waitOp.getResult(), cbOperand);
+        continue;
+      }
+    }
+
+    // Handle remote_load operations - skip if loading from the fused operand
+    // (producer's result), since the producer's computation is now inline.
+    if (auto loadOp = dyn_cast<d2m::RemoteLoadOp>(&op)) {
+      // Check if this remote_load is loading from the producer's result
+      // (the fusedOperand value).
+      if (loadOp.getMemref() == fusedOperand->get()) {
+        // Map the remote_load result directly to the producer's yielded value.
+        irMap.map(loadOp.getResult(), producerYieldedValue);
         continue;
       }
     }

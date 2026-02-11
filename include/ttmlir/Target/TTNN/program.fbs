@@ -1,6 +1,7 @@
 include "ttmlir/Target/Common/types.fbs";
 include "ttmlir/Target/Common/debug_info.fbs";
 include "ttmlir/Target/TTNN/types.fbs";
+include "ttmlir/Target/TTNN/operations/debug.fbs";
 include "ttmlir/Target/TTNN/operations/ccl.fbs";
 include "ttmlir/Target/TTNN/operations/get_device.fbs";
 include "ttmlir/Target/TTNN/operations/conv.fbs";
@@ -30,14 +31,15 @@ include "ttmlir/Target/TTNN/operations/transformer.fbs";
 namespace tt.target.ttnn;
 
 union OpType {
+  AggregateTensorOp,
   AllGatherOp,
+  AllReduceOp,
   ArangeOp,
   AssignOp,
   BatchNormInferenceOp,
   BatchNormTrainingOp,
   BeginTraceCaptureOp,
   CaptureOrExecuteTraceOp,
-  CollectivePermuteOp,
   ConcatOp,
   ConcatenateHeadsOp,
   RotaryEmbeddingLlamaOp,
@@ -47,8 +49,11 @@ union OpType {
   ConstantOp,
   Conv2dOp,
   ConvTranspose2dOp,
+  Conv3dOp,
   CpuOp,
   DeallocateOp,
+  DistributeTensorOp,
+  DropoutOp,
   EltwiseBinaryCompositeOp,
   EltwiseBinaryCompositeScalarOp,
   EltwiseBinaryOp,
@@ -61,6 +66,7 @@ union OpType {
   EmptyOp,
   EndTraceCaptureOp,
   ExecuteTraceOp,
+  ExperimentalEltwiseBinaryBackwardOp,
   FillCacheOp,
   FromDeviceOp,
   FullOp,
@@ -68,6 +74,7 @@ union OpType {
   GenericOp,
   GetDeviceOp,
   GlobalAvgPool2dOp,
+  LayerNormOp,
   LinearOp,
   LoadCachedOp,
   // ANCHOR: adding_an_op_matmul_fbs_op_type
@@ -87,6 +94,8 @@ union OpType {
   Pool2dOp,
   PrepareConv2dBiasOp,
   PrepareConv2dWeightsOp,
+  PrepareConvTranspose2dBiasOp,
+  PrepareConvTranspose2dWeightsOp,
   RandOp,
   ReductionArgMaxOp,
   ReductionOp,
@@ -114,6 +123,9 @@ union OpType {
   WriteTensorOp,
   DumpTensorOp,
   LoadTensorOp,
+  AnnotateOp,
+  BreakpointOp,
+  MemorySnapshotOp,
 }
 
 table Operation {

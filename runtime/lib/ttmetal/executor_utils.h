@@ -9,7 +9,7 @@
 #include "tt/runtime/detail/common/common.h"
 #include "tt/runtime/detail/ttmetal/ttmetal.h"
 
-#include "ttmlir/Target/TTMetal/Target.h"
+#include "tt-metalium/allocator.hpp"
 
 #include <filesystem>
 #include <functional>
@@ -242,17 +242,37 @@ inline std::string kernelConfigTypeString(
   // return a string representation of the kernel config type
   if (const auto *dataMovementConfig =
           std::get_if<tt_metal::DataMovementConfig>(&kernelConfig)) {
-    return "data_movement" +
-           std::to_string(
-               static_cast<
-                   std::underlying_type_t<tt_metal::DataMovementProcessor>>(
-                   dataMovementConfig->processor)) +
-           "_noc" + std::to_string(dataMovementConfig->noc);
+    std::string dataMovementCore = "";
+    switch (dataMovementConfig->processor) {
+    case (tt_metal::DataMovementProcessor::RISCV_0):
+      dataMovementCore = "brisc";
+      break;
+    case (tt_metal::DataMovementProcessor::RISCV_1):
+      dataMovementCore = "ncrisc";
+      break;
+    // Handle RISCV_2 to RISCV_7 for Quasar Data Movement Processors
+    // Quasar RISCV_0/RISCV_1 map to dm0, dm1 on quasar.
+    // TODO @jameszianxu Case this string generation based on processor type.
+    case (tt_metal::DataMovementProcessor::RISCV_2):
+      return "quasar_dm2";
+    case (tt_metal::DataMovementProcessor::RISCV_3):
+      return "quasar_dm3";
+    case (tt_metal::DataMovementProcessor::RISCV_4):
+      return "quasar_dm4";
+    case (tt_metal::DataMovementProcessor::RISCV_5):
+      return "quasar_dm5";
+    case (tt_metal::DataMovementProcessor::RISCV_6):
+      return "quasar_dm6";
+    case (tt_metal::DataMovementProcessor::RISCV_7):
+      return "quasar_dm7";
+    }
+
+    return dataMovementCore + "_noc" + std::to_string(dataMovementConfig->noc);
   } else if (std::holds_alternative<tt_metal::ComputeConfig>(kernelConfig)) {
-    return "compute";
+    return "trisc";
   } else if (const auto *ethernetConfig =
                  std::get_if<tt_metal::EthernetConfig>(&kernelConfig)) {
-    return "ethernet" +
+    return "erisc" +
            std::to_string(
                static_cast<
                    std::underlying_type_t<tt_metal::DataMovementProcessor>>(
@@ -285,14 +305,11 @@ inline std::string
 coreRangeToString(const tt::tt_metal::CoreRangeSet &coreRanges) {
   std::string result;
   for (const auto &coreRange : coreRanges.ranges()) {
-    result += std::to_string(coreRange.start_coord.y) + "_" +
-              std::to_string(coreRange.start_coord.x) + "-" +
-              std::to_string(coreRange.end_coord.y) + "_" +
+    result += "__y" + std::to_string(coreRange.start_coord.y) + "x" +
+              std::to_string(coreRange.start_coord.x) + "-y" +
+              std::to_string(coreRange.end_coord.y) + "x" +
               std::to_string(coreRange.end_coord.x);
-    result += "__";
   }
-  result.pop_back();
-  result.pop_back();
 
   return result;
 }
@@ -319,9 +336,6 @@ inline std::string createKernelFilePath(
     path += kernelDebugInfo;
     path += "_";
     path += kernelConfigTypeString(kernelConfig);
-
-    // Double underscore to visually separate core ranges from the rest.
-    path += "__";
     path += coreRangeToString(coreRangeSet);
   }
   path += extention;
@@ -469,10 +483,10 @@ createKernelConfig(
   switch (kernelConfig->type_type()) {
   case target::metal::KernelConfigType::NocConfig: {
     switch (kernelConfig->type_as_NocConfig()->noc_index()) {
-    case tt::target::metal::NocIndex::Noc0: {
+    case tt::target::NocIndex::Noc0: {
       return tt_metal::ReaderDataMovementConfig(compileArgs);
     }
-    case tt::target::metal::NocIndex::Noc1: {
+    case tt::target::NocIndex::Noc1: {
       return tt_metal::WriterDataMovementConfig(compileArgs);
     }
     }
@@ -492,11 +506,11 @@ createKernelConfig(
     }
 
     switch (kernelConfig->type_as_EthernetConfig()->noc_index()) {
-    case tt::target::metal::NocIndex::Noc0: {
+    case tt::target::NocIndex::Noc0: {
       ethernetConfig.noc = tt_metal::NOC::NOC_0;
       break;
     }
-    case tt::target::metal::NocIndex::Noc1: {
+    case tt::target::NocIndex::Noc1: {
       ethernetConfig.noc = tt_metal::NOC::NOC_1;
       break;
     }

@@ -136,6 +136,16 @@ std::optional<::ttnn::operations::conv::conv2d::Conv2dSliceConfig>
 getConv2dSliceConfig(
     const std::optional<Conv2dSliceConfigAttr> &conv2dSliceConfig);
 
+std::optional<::ttnn::operations::transformer::SDPAProgramConfig>
+getSDPAProgramConfig(
+    const std::optional<SDPAProgramConfigAttr> &sdpaProgramConfig);
+
+std::optional<std::string> getScatterReductionType(
+    const std::optional<ttcore::ReduceTypeAttr> &reduceTypeAttr);
+
+std::optional<::ttnn::operations::matmul::MatmulProgramConfig>
+getMatmulProgramConfig(mlir::Attribute programConfigAttr);
+
 } // namespace conversion
 } // namespace mlir::tt::ttnn::op_model
 

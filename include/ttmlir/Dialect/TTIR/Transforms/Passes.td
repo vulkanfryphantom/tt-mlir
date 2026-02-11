@@ -24,11 +24,16 @@ def TTIRImplicitBroadcastFold: Pass<"ttir-implicit-broadcast-fold", "::mlir::Mod
   }];
 }
 
-def TTIRHoistTransform: Pass<"ttir-cpu-hoist-transform", "::mlir::ModuleOp">
+def CPUHoistTransform: Pass<"cpu-hoist-transform", "::mlir::ModuleOp">
 {
   let summary = "Transform to perform hoist mechanics on any ops marked to be hoisted for CPU lowering";
   let description = [{
-    Transform pass which runs an analysis pass to find ops which should be hoisted, and then hoists those ops.  Currently we only have a manual analysis which requires a commandline list of named locs to hoist--in the future, we will have an automatic analysis as well.
+    Transform pass which runs an analysis pass to find ops which should be hoisted, and then hoists those ops.
+    The analysis behaviour can be customized when instantiating the pass.
+
+    Each of the ops / sets of ops which are hoisted are moved into their own function in a CPU module.
+    A function declaration is created in the device module, and the original ops are replaced with a
+    call to that function declaration.
 
     Example:
     input:
@@ -46,15 +51,15 @@ def TTIRHoistTransform: Pass<"ttir-cpu-hoist-transform", "::mlir::ModuleOp">
         builtin.module {
           func.func @add(%arg0: tensor<32x32xbf16>, %arg1: tensor<32x32xbf16>) -> tensor<32x32xbf16> {
             %0 = ttir.empty() : tensor<32x32xbf16>
-            %1 = call @hoisted_ttir_add_32x32xbf16_32x32xbf16_32x32xbf16_func_decl(%arg0, %arg1, %0) : (tensor<32x32xbf16>, tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
+            %1 = call @cpu_hoisted_ttir_add_<hash>(%arg0, %arg1, %0) : (tensor<32x32xbf16>, tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
             return %1 : tensor<32x32xbf16>
           }
-          func.func private @hoisted_ttir_add_32x32xbf16_32x32xbf16_32x32xbf16_func_decl(tensor<32x32xbf16>, tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
+          func.func private @cpu_hoisted_ttir_add_<hash>(tensor<32x32xbf16>, tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
         }
       }
       ttcore.cpu_module {
         builtin.module {
-          func.func @hoisted_ttir_add_32x32xbf16_32x32xbf16_32x32xbf16_func(%arg0: tensor<32x32xbf16>, %arg1: tensor<32x32xbf16>, %arg2: tensor<32x32xbf16>) -> tensor<32x32xbf16> attributes {arg_ranks = [2, 2, 2, 2]} {
+          func.func @cpu_hoisted_ttir_add_<hash>(%arg0: tensor<32x32xbf16>, %arg1: tensor<32x32xbf16>, %arg2: tensor<32x32xbf16>) -> tensor<32x32xbf16> attributes {arg_ranks = [2, 2, 2, 2], result_ranks = [2]} {
             %0 = "ttir.add"(%arg0, %arg1, %arg2) : (tensor<32x32xbf16>, tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
             return %0 : tensor<32x32xbf16>
           }
@@ -63,14 +68,16 @@ def TTIRHoistTransform: Pass<"ttir-cpu-hoist-transform", "::mlir::ModuleOp">
   }];
 
   let dependentDialects = ["::mlir::tt::ttcore::TTCoreDialect"];
+
+  let constructor = "createCPUHoistManuallyTaggedOpsTransform()";
 }
 
 def ElementTypeNormalization: Pass<"ttir-element-type-normalization", "::mlir::ModuleOp">
 {
   let summary = "Normalize element types into list of supported types.";
   let description = [{
-    "This pass walks through the graph and normalizes the element types into a list of supported types. This is useful for lowering
-        to a target that only supports a subset of the element types.
+    This pass walks through the graph and normalizes the element types into a list of supported types. This is useful for lowering
+    to a target that only supports a subset of the element types.
   }];
 
   list<Option> options = [
@@ -131,7 +138,8 @@ def TTIREraseInverseOps: Pass<"ttir-erase-inverse-ops", "::mlir::ModuleOp">
   list<Option> options = [
     Option<"enableCommuteUpwards", "enable-commute-upwards", "bool", "true", "Enable commuting upwards. This should only be false for testing purposes (i.e you want to test a commute downwards pattern)">,
     Option<"enableCommuteDownwards", "enable-commute-downwards", "bool", "true", "Enable commuting downwards. This should only be false for testing purposes (i.e you want to test a commute upwards pattern)">,
-    Option<"maxIterations", "max-iterations", "uint64_t", "100", "Maximum number of iterations to perform commuting. The number of TMs is expected to converge before this limit is reached.">
+    Option<"maxIterations", "max-iterations", "uint64_t", "100", "Maximum number of iterations to perform commuting. The number of TMs is expected to converge before this limit is reached.">,
+    Option<"force", "force", "bool", "true", "Force the pass to run even if we don't expect any inverse TMs (no operations have TTIR_FlattenedCompatInfoAttr). When false, the pass only runs on funcOps containing at least one operation with the flattened_compat_info attribute.">
   ];
 }
 
@@ -189,7 +197,74 @@ def TTIRFusing: Pass<"ttir-fusing", "::mlir::ModuleOp">
              "ttnn-enable-conv2d-with-multiply-pattern",
              "bool", /*default=*/"false",
              "Controls if we should enable the Conv2dWithMultiply pattern">,
+      Option<"permuteMatmulEnabled",
+             "enable-permute-matmul-fusion",
+             "bool", /*default=*/"true",
+             "Fuse permute ops into matmul/linear transpose attributes">,
   ];
+}
+
+def TTIRMoveReshapeToConstant: Pass<"ttir-move-reshape-to-constant", "::mlir::ModuleOp">
+{
+  let summary = "Move reshapes from activation paths to constant paths.";
+  let description = [{
+    This pass identifies reshape operations that exist solely to match the shape
+    of a constant tensor operand in elementwise operations. Instead of reshaping
+    the activation tensor, it moves the inverse reshape onto the constant path,
+    which can then be folded or const-eval'd away.
+
+    Example:
+      Before:
+        %const = ttir.constant() {value = dense<2.0> : tensor<32x1x2560xf32>} : () -> tensor<32x1x2560xf32>
+        %activation = ... : tensor<32x2560xf32>
+        %reshaped = ttir.reshape(%activation) {shape = [32, 1, 2560]} : ... -> tensor<32x1x2560xf32>
+        %result = ttir.pow(%reshaped, %const) : ... -> tensor<32x1x2560xf32>
+
+      After:
+        %const = ttir.constant() {value = dense<2.0> : tensor<32x1x2560xf32>} : () -> tensor<32x1x2560xf32>
+        %const_reshaped = ttir.reshape(%const) {shape = [32, 2560]} : ... -> tensor<32x2560xf32>
+        %activation = ... : tensor<32x2560xf32>
+        %result = ttir.pow(%activation, %const_reshaped) : ... -> tensor<32x2560xf32>
+
+    The reshape on the constant path can be folded away during const-eval, removing
+    the reshape from the critical activation path.
+  }];
+
+  let dependentDialects = ["mlir::tt::ttcore::TTCoreDialect", "mlir::tt::ttir::TTIRDialect"];
+}
+
+def TTIRFoldConstantReshapeBroadcast: Pass<"ttir-fold-constant-reshape-broadcast", "::mlir::ModuleOp">
+{
+  let summary = "Fold reshape and broadcast operations on constants into new constants.";
+  let description = [{
+    This pass folds reshape and broadcast operations on constant tensors when the
+    result is consumed by elementwise operations (add, sub, mul, div, pow). Instead
+    of keeping the reshape/broadcast op, it creates a new constant with the target shape.
+
+    Reshape Example:
+      Before:
+        %const = ttir.constant() {value = dense<2.0> : tensor<32x1x2560xf32>} : () -> tensor<32x1x2560xf32>
+        %const_reshaped = ttir.reshape(%const) {shape = [32, 2560]} : ... -> tensor<32x2560xf32>
+        %result = ttir.pow(%activation, %const_reshaped) : ... -> tensor<32x2560xf32>
+
+      After:
+        %const = ttir.constant() {value = dense<2.0> : tensor<32x2560xf32>} : () -> tensor<32x2560xf32>
+        %result = ttir.pow(%activation, %const) : ... -> tensor<32x2560xf32>
+
+    Broadcast Example:
+      Before:
+        %const = ttir.constant() {value = dense<2.0> : tensor<1x2560xf32>} : () -> tensor<1x2560xf32>
+        %const_bcast = ttir.broadcast(%const) : ... -> tensor<32x2560xf32>
+        %result = ttir.multiply(%activation, %const_bcast) : ... -> tensor<32x2560xf32>
+
+      After:
+        %const = ttir.constant() {value = dense<2.0> : tensor<32x2560xf32>} : () -> tensor<32x2560xf32>
+        %result = ttir.multiply(%activation, %const) : ... -> tensor<32x2560xf32>
+
+    This eliminates the reshape/broadcast operation entirely from the graph.
+  }];
+
+  let dependentDialects = ["mlir::tt::ttcore::TTCoreDialect", "mlir::tt::ttir::TTIRDialect"];
 }
 
 def TTIRMultiDeviceTensorAnnotation: Pass<"ttir-multi-device-tensor-annotation", "::mlir::ModuleOp">

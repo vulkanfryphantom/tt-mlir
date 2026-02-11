@@ -9,6 +9,7 @@
 #include "ttmlir/Dialect/TTNN/Types/Types.h"
 #include "ttmlir/Dialect/TTNN/Utils/TransformUtils.h"
 #include "ttmlir/Dialect/TTNN/Utils/Utils.h"
+#include "ttmlir/FunctionTypes.h"
 #include "ttmlir/Utils.h"
 #include <atomic>
 
@@ -40,6 +41,7 @@ private:
     shouldHoist &= !::mlir::isa<mlir::tt::ttcore::LoadCachedOp>(op);
     shouldHoist &= !::mlir::isa<mlir::tt::ttnn::CaptureOrExecuteTraceOp>(op);
     shouldHoist &= !::mlir::isa<mlir::tt::ttnn::GetDeviceOp>(op);
+    shouldHoist &= !::mlir::isa<mlir::tt::ttnn::MeshShardOp>(op);
     shouldHoist &=
         !(op->hasTrait<mlir::tt::ttcore::Trait::TTCoreCreationOpTrait>());
     return shouldHoist;
@@ -217,7 +219,9 @@ private:
     builder.setInsertionPoint(funcOp);
     auto traceFuncOp = builder.create<func::FuncOp>(
         funcOp.getLoc(), traceFuncName, traceFuncType);
-    traceFuncOp->setAttr(g_TTNNTraceAttrName, builder.getUnitAttr());
+    ttmlir::utils::setFunctionType(traceFuncOp,
+                                   ttmlir::utils::FunctionType::TraceMain);
+
     traceFuncOp.setAllArgAttrs(inputAttrs);
     traceFuncOp.setPrivate();
 
@@ -328,7 +332,9 @@ private:
     auto runAndCaptureTraceFunc = builder.create<func::FuncOp>(
         funcOp.getLoc(), runAndCaptureTraceFuncName,
         runAndCaptureTraceFuncType);
-    runAndCaptureTraceFunc->setAttr(g_TTNNTraceAttrName, builder.getUnitAttr());
+    ttmlir::utils::setFunctionType(
+        runAndCaptureTraceFunc,
+        ttmlir::utils::FunctionType::TraceRunAndCapture);
     if (traceFunc.getAllArgAttrs()) {
       runAndCaptureTraceFunc.setAllArgAttrs(traceFunc.getAllArgAttrs());
     }
@@ -360,6 +366,7 @@ private:
 
       RankedTensorType inputTensorType =
           mlir::cast<RankedTensorType>(inputType);
+
       ttnn::TTNNLayoutAttr ttnnLayoutAttr =
           mlir::cast<ttnn::TTNNLayoutAttr>(inputTensorType.getEncoding());
       ttnn::MemoryConfigAttr memoryConfigAttr = ttnn::MemoryConfigAttr::get(
@@ -369,7 +376,7 @@ private:
                                          device.getWorkerGrid()));
 
       auto emptyOp = builder.create<ttnn::EmptyOp>(
-          runAndCaptureTraceFunc.getLoc(), inputType, deviceOp,
+          runAndCaptureTraceFunc.getLoc(), inputTensorType, deviceOp,
           ttnn::ShapeAttr::get(context, inputTensorType.getShape()),
           ttcore::DataTypeAttr::get(context, ttnnLayoutAttr.getDataType()),
           ttnn::LayoutAttr::get(context, ttnnLayoutAttr.getLayout()),
@@ -464,7 +471,8 @@ private:
     builder.setInsertionPoint(funcOp);
     auto executeTraceFunc = builder.create<func::FuncOp>(
         funcOp.getLoc(), executeTraceFuncName, executeTraceFuncType);
-    executeTraceFunc->setAttr(g_TTNNTraceAttrName, builder.getUnitAttr());
+    ttmlir::utils::setFunctionType(executeTraceFunc,
+                                   ttmlir::utils::FunctionType::TraceExecute);
     executeTraceFunc.setPrivate();
 
     // Build the body of the function
@@ -579,13 +587,8 @@ private:
   }
 
   mlir::LogicalResult processFuncOp(func::FuncOp funcOp) {
-    // skip const-eval functions
-    if (ttmlir::utils::isConstEvalFunc(funcOp)) {
-      return mlir::success();
-    }
-
-    // skip trace functions
-    if (utils::isTTNNTraceFunc(funcOp)) {
+    // Skip non-forward functions.
+    if (!ttmlir::utils::isForwardDeviceFunc(funcOp)) {
       return mlir::success();
     }
 
@@ -595,20 +598,50 @@ private:
 
     llvm::SmallVector<Operation *> opsToHoist;
 
-    bool seenHoistableOp = false;
     mlir::Block &block = funcOp.getBlocks().front();
+
+    // Collect all hoistable ops, but skip the first non-hoistable ops and the
+    // last non-hoistable ops. Non-hoistable ops at the boundaries should remain
+    // outside the trace
+    bool startedCollecting = false;
+    llvm::SmallVector<Operation *> allOps;
     for (mlir::Operation &op : block.getOperations()) {
-      if (shouldHoistOp(&op)) {
-        // Hoist all ops starting from this op into a new func
-        seenHoistableOp = true;
-        opsToHoist.push_back(&op);
-        continue;
+      if (!::mlir::isa<func::ReturnOp>(op)) {
+        allOps.push_back(&op);
       }
-      // If a non-hoistable op is found after a hoistable op, it must be a
-      // return op
-      if (seenHoistableOp && !::mlir::isa<func::ReturnOp>(op)) {
-        return op.emitError(
-            "Non-hoistable op found after seeing a hoistable op");
+    }
+
+    // Find the first hoistable op
+    size_t firstHoistable = 0;
+    for (size_t i = 0; i < allOps.size(); i++) {
+      if (shouldHoistOp(allOps[i])) {
+        firstHoistable = i;
+        startedCollecting = true;
+        break;
+      }
+    }
+
+    // If we found hoistable ops, collect them until we hit non-hoistable ops at
+    // the end
+    if (startedCollecting) {
+      // Find the last hoistable op (before any trailing non-hoistable ops)
+      size_t lastHoistable = firstHoistable;
+      for (size_t i = allOps.size() - 1; i > firstHoistable; i--) {
+        if (shouldHoistOp(allOps[i])) {
+          lastHoistable = i;
+          break;
+        }
+      }
+
+      // Collect all hoistable ops between first and last
+      for (size_t i = firstHoistable; i <= lastHoistable; i++) {
+        if (shouldHoistOp(allOps[i])) {
+          opsToHoist.push_back(allOps[i]);
+        } else {
+          // We found a non-hoistable op in the middle - this is an error
+          return allOps[i]->emitError(
+              "Non-hoistable op found in the middle of hoistable ops");
+        }
       }
     }
 

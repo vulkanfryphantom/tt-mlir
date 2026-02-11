@@ -20,10 +20,12 @@
 #include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
 #include "ttmlir/Dialect/TTNN/IR/TTNNOpsTypes.h"
 #include "ttmlir/Dialect/TTNN/IR/TTNNTraits.h"
+#include "ttmlir/Dialect/TTNN/Interfaces/TTNNTensorSpecInterface.h"
 #include "ttmlir/Dialect/TTNN/Pipelines/TTNNPipelines.h"
 #include "ttmlir/Dialect/TTNN/Transforms/Passes.h"
 #include "ttmlir/Dialect/TTNN/Utils/PassOverrides.h"
 #include "ttmlir/Dialect/TTNN/Utils/Utils.h"
+#include "ttmlir/FunctionTypes.h"
 #include "ttmlir/OpModel/TTNN/SingletonDeviceContext.h"
 #include "ttmlir/Support/Logger.h"
 #include "ttmlir/Utils.h"
@@ -48,7 +50,7 @@
 namespace mlir::tt::ttnn {
 
 TTNNOptimizerOptions::TTNNOptimizerOptions(
-    const TTIRToTTNNBackendPipelineOptions &pipelineOptions)
+    const TTIRToTTNNDevicePipelineOptions &pipelineOptions)
     : insertMemReconfig(pipelineOptions.insertMemReconfig),
       overrideOutputLayout(pipelineOptions.overrideOutputLayout),
       overrideConv2dConfig(pipelineOptions.overrideConv2dConfig),
@@ -58,8 +60,7 @@ TTNNOptimizerOptions::TTNNOptimizerOptions(
       memoryLayoutAnalysisPolicy(pipelineOptions.memoryLayoutAnalysisPolicy),
       memReconfigEnabled(pipelineOptions.memReconfigEnabled),
       maxLegalLayouts(pipelineOptions.maxLegalLayouts),
-      rowMajorEnabled(pipelineOptions.rowMajorEnabled),
-      tensorL1UsageCap(pipelineOptions.tensorL1UsageCap) {}
+      rowMajorEnabled(pipelineOptions.rowMajorEnabled) {}
 
 namespace impl {
 
@@ -130,7 +131,6 @@ public:
     memoryLayoutAnalysisPolicy = std::move(options.memoryLayoutAnalysisPolicy);
     maxLegalLayouts = std::move(options.maxLegalLayouts);
     rowMajorEnabled = std::move(options.rowMajorEnabled);
-    tensorL1UsageCap = std::move(options.tensorL1UsageCap);
   }
 
 protected:
@@ -181,20 +181,6 @@ protected:
       ::llvm::cl::desc(
           "Enable row major layout generation in legal layout analysis."),
       ::llvm::cl::init(false)};
-  ::mlir::Pass::Option<float> tensorL1UsageCap{
-      *this, OptionNames::tensorL1UsageCap,
-      ::llvm::cl::desc(
-          "Override tensor L1 usage cap in L1 Interleaved Fallback Analysis "
-          "and Memory Layout Analysis. [0.0-1.0]"),
-      ::llvm::cl::init(1.0f)};
-
-  // Calculate the usable L1 cache size with capacity scaling.
-  // For analysis purposes, usableL1CacheSize is scaled by a cap value between
-  // 0.0 and 1.0, where 1.0 means the entire L1 cache can be used by ops.
-  // This cap is set by a flag in the pipeline options.
-  unsigned getScaledUsableL1Size(const ttcore::ChipDescAttr &chipDesc) const {
-    return chipDesc.getUsableL1Size() * tensorL1UsageCap;
-  }
 
 private:
   friend std::unique_ptr<::mlir::Pass> createTTNNOptimizer() {
@@ -241,9 +227,6 @@ public:
     ttcore::GridAttr deviceGrid =
         ttcore::lookupDevice(moduleOp).getWorkerGrid();
 
-    ttcore::SystemDescAttr systemDesc = mlir::cast<ttcore::SystemDescAttr>(
-        moduleOp->getAttr(ttcore::SystemDescAttr::name));
-    ttcore::ChipDescAttr chipDesc = systemDesc.getChipDescs()[0];
     llvm::DenseMap<Operation *, std::vector<OpConfig>> legalConfigs;
     // Map to store only L1 Interleaved legal configs for
     // L1InterleavedFallbackAnalysis.
@@ -275,8 +258,8 @@ public:
     tracePossibleLayouts(tensorTypePossibleLayouts);
 
     moduleOp->walk([&](func::FuncOp func) {
-      // Filter out all const-eval functions.
-      if (ttmlir::utils::isConstEvalFunc(func)) {
+      // Apply analysis only on forward functions.
+      if (!ttmlir::utils::isForwardDeviceFunc(func)) {
         return;
       }
 
@@ -331,6 +314,7 @@ public:
     llvm::DenseMap<func::FuncOp, llvm::SmallVector<Operation *>> opSchedule;
     llvm::DenseMap<Edge, MemReconfigEntry> memReconfigEntryMap;
     std::vector<Operation *> spillToDramOps;
+    std::vector<Operation *> spillToL1InterleavedOps;
 
     // Extract override resharding edges
     //
@@ -345,14 +329,15 @@ public:
       MemoryLayoutAnalysis memoryLayoutAnalysis =
           getAnalysis<MemoryLayoutAnalysis>();
       memoryLayoutAnalysis.init(MemoryLayoutAnalysisInput(
-          &tensorTypePossibleLayouts, legalConfigs,
-          getScaledUsableL1Size(chipDesc), overrideReshardEdges,
+          &tensorTypePossibleLayouts, legalConfigs, overrideReshardEdges,
           overrideOutputLayout, memoryLayoutAnalysisPolicy));
       legalConfigs = memoryLayoutAnalysis.getResult().legalConfigs;
       opSchedule = memoryLayoutAnalysis.getResult().schedule;
       memReconfigEntryMap =
           memoryLayoutAnalysis.getResult().memReconfigEntryMap;
       spillToDramOps = memoryLayoutAnalysis.getResult().spillToDramOps;
+      spillToL1InterleavedOps =
+          memoryLayoutAnalysis.getResult().spillToL1InterleavedOps;
     }
 
     // Manually overriden resharding edges should be added to the
@@ -375,7 +360,9 @@ public:
     // No further analysis.
     //
     moduleOp->walk([&](func::FuncOp func) {
-      if (ttmlir::utils::isConstEvalFunc(func)) {
+      // Apply analysis only on forward functions.
+      //
+      if (!ttmlir::utils::isForwardDeviceFunc(func)) {
         return;
       }
 
@@ -447,6 +434,13 @@ public:
           //
           TTNNLayoutAttr layoutAttr =
               mlir::cast<TTNNLayoutAttr>(newTensorType.getEncoding());
+
+          // Update layout attribute for ops that have layout attribute.
+          if (TTNNLayoutOpInterface opWithLayoutIF =
+                  mlir::dyn_cast<TTNNLayoutOpInterface>(op)) {
+            opWithLayoutIF.setLayoutAttr(
+                LayoutAttr::get(op->getContext(), layoutAttr.getLayout()));
+          }
 
           op->getResult(0).setType(newTensorType);
 
@@ -538,7 +532,37 @@ public:
                       // resolved, set the deviceComputeKernelConfig here as
                       // well and merge with the Conv2dOp case above.
                     }
-                  });
+                  })
+              .Case<ttnn::MatmulOp, ttnn::LinearOp>([&](auto matmulOp) {
+                auto opAttributes = opConfigAnalysis.getResult().at(op);
+                if (std::holds_alternative<ttnn::MatmulAttrs>(
+                        opAttributes.opSpecificAttrs)) {
+                  ttnn::MatmulAttrs matmulAttrs =
+                      std::get<ttnn::MatmulAttrs>(opAttributes.opSpecificAttrs);
+                  if (matmulAttrs.matmulProgramConfig.has_value()) {
+                    auto programConfig =
+                        matmulAttrs.matmulProgramConfig.value();
+                    matmulOp.setMatmulProgramConfigAttr(programConfig);
+                    // Workaround for tt-metal issue #35060: If the program
+                    // config has a fused activation, remove the activation
+                    // attribute from the op to avoid duplicate activations.
+                    // https://github.com/tenstorrent/tt-metal/issues/35060
+                    bool hasFusedActivation =
+                        llvm::TypeSwitch<mlir::Attribute, bool>(programConfig)
+                            .Case<
+                                MatmulMultiCoreReuseMultiCastProgramConfigAttr,
+                                MatmulMultiCoreReuseMultiCast1DProgramConfigAttr,
+                                MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfigAttr>(
+                                [](auto config) {
+                                  return config.getFusedActivation() != nullptr;
+                                })
+                            .Default([](mlir::Attribute) { return false; });
+                    if (hasFusedActivation) {
+                      matmulOp.removeActivationAttr();
+                    }
+                  }
+                }
+              });
         }
       });
 
@@ -549,6 +573,7 @@ public:
       }
 
       processSpillOps(spillToDramOps, deviceGrid, insertedMemoryReconfigOps);
+      processSpillToL1InterleavedOps(spillToL1InterleavedOps, deviceGrid);
 
       // Try finding ops that can be upgraded from DRAM to L1 interleaved
       // layout.
@@ -556,8 +581,7 @@ public:
         L1InterleavedFallbackAnalysis l1InterleavedFallbackAnalysis =
             getAnalysis<L1InterleavedFallbackAnalysis>();
         l1InterleavedFallbackAnalysis.init(L1InterleavedFallbackAnalysisInput(
-            l1InterleavedLegalConfigs, opConfigAnalysis.getResult(), func,
-            getScaledUsableL1Size(chipDesc)));
+            l1InterleavedLegalConfigs, opConfigAnalysis.getResult(), func));
         auto l1InterleavedOpConfigs =
             l1InterleavedFallbackAnalysis.getResult().upgradedConfigs;
 
@@ -699,33 +723,48 @@ private:
       llvm::ArrayRef<int64_t> producerOpTensorShape =
           producerOpTensorType.getShape();
 
+      TTNNLayoutAttr producerOpLayout =
+          mlir::cast<TTNNLayoutAttr>(producerOpTensorType.getEncoding());
+
       // Pick first layout from the list of layouts or consumer output layout if
       // this is the case of an override.
-      TTNNLayoutAttr producerOpLayout =
-          overridenReconfig
-              ? mlir::cast<TTNNLayoutAttr>(
-                    mlir::cast<RankedTensorType>(
-                        consumerOp->getResult(0).getType())
-                        .getEncoding())
-              : memReconfigEntry.reshardOutputConfigMap
-                    .at(memReconfigEntry
-                            .getSelectedReshardOutputConfigBitIndex())
-                    .front()
-                    .outputLayout;
+      TTNNLayoutAttr reshardOpLayout = nullptr;
+      if (overridenReconfig) {
+        reshardOpLayout = mlir::cast<TTNNLayoutAttr>(
+            mlir::cast<RankedTensorType>(consumerOp->getResult(0).getType())
+                .getEncoding());
+      } else {
+        TTNNLayoutAttr bestCandidateLayout = nullptr;
+        for (const OpConfig &layoutEntry :
+             memReconfigEntry.reshardOutputConfigMap.at(
+                 memReconfigEntry.getSelectedReshardOutputConfigBitIndex())) {
+          if (layoutEntry.outputLayout.isTiled() ==
+              producerOpLayout.isTiled()) {
+            bestCandidateLayout = layoutEntry.outputLayout;
+            TTMLIR_TRACE(ttmlir::LogComponent::Optimizer,
+                         "Selected reshard layout (keeps tiled property): {}",
+                         bestCandidateLayout);
+            break;
+          }
+          if (!bestCandidateLayout) {
+            TTMLIR_TRACE(ttmlir::LogComponent::Optimizer,
+                         "Selected reshard layout (first candidate): {}",
+                         layoutEntry.outputLayout);
+            bestCandidateLayout = layoutEntry.outputLayout;
+          }
+        }
+        reshardOpLayout = bestCandidateLayout;
+      }
 
-      // TODO(nobradovic): Match memory space and layout of consumer op.
-      // This actually needs to be properly resolved based on op type, output
-      // layout and other inputs.
-      //
       RankedTensorType newTensorType = RankedTensorType::get(
           producerOpTensorShape, producerOpTensorType.getElementType(),
-          producerOpLayout);
+          reshardOpLayout);
 
       MemoryConfigAttr outputMemConfigAttr = MemoryConfigAttr::get(
-          consumerOp->getContext(), producerOpLayout.getMemLayout(),
+          consumerOp->getContext(), reshardOpLayout.getMemLayout(),
           BufferTypeAttr::get(consumerOp->getContext(),
-                              producerOpLayout.getBufferType()),
-          utils::createShardSpecIfNeeded(producerOpLayout, deviceGrid));
+                              reshardOpLayout.getBufferType()),
+          utils::createShardSpecIfNeeded(reshardOpLayout, deviceGrid));
 
       // If producerOp is a toLayoutOp, adjust its output layout(update
       // inplace) to reflect consumerOp's output layout. If producerOp is not a
@@ -734,7 +773,7 @@ private:
       //
       if (isa_and_nonnull<ToLayoutOp>(producerOp)) {
         ToLayoutOp toLayoutOp = llvm::cast<ToLayoutOp>(producerOp);
-        toLayoutOp.setLayout(producerOpLayout.getLayout());
+        toLayoutOp.setLayout(reshardOpLayout.getLayout());
         toLayoutOp.setMemoryConfigAttr(outputMemConfigAttr);
         toLayoutOp.getResult().setType(newTensorType);
       } else {
@@ -746,9 +785,9 @@ private:
             newTensorType,                             // output type
             consumerOp->getOperand(edge.operandIndex), // input value
             LayoutAttr::get(consumerOp->getContext(),
-                            producerOpLayout.getLayout()),
+                            reshardOpLayout.getLayout()),
             ttcore::DataTypeAttr::get(consumerOp->getContext(),
-                                      producerOpLayout.getDataType()),
+                                      reshardOpLayout.getDataType()),
             outputMemConfigAttr);
 
         consumerOp->setOperand(edge.operandIndex,
@@ -888,6 +927,55 @@ private:
               memoryReconfigOp, ttmlir::opToString(spilledOp));
           memoryReconfigOp->setOperand(0, spilledOp->getResult(0));
         }
+      }
+    }
+  }
+
+  // Insert ToLayoutOp to convert L1 sharded → L1 interleaved for ops
+  // whose consumers need interleaved input (e.g., reshape).
+  void processSpillToL1InterleavedOps(
+      const std::vector<Operation *> &spillToL1InterleavedOps,
+      ttcore::GridAttr deviceGrid) {
+
+    for (Operation *spilledOp : spillToL1InterleavedOps) {
+      RankedTensorType tensorType =
+          mlir::cast<RankedTensorType>(spilledOp->getResult(0).getType());
+      TTNNLayoutAttr layoutAttr =
+          mlir::cast<TTNNLayoutAttr>(tensorType.getEncoding());
+
+      TTNNLayoutAttr l1InterleavedLayout =
+          layoutAttr.withBufferType(BufferType::L1)
+              .withMemoryLayout(TensorMemoryLayout::Interleaved);
+      RankedTensorType newTensorType = RankedTensorType::get(
+          tensorType.getShape(), tensorType.getElementType(),
+          l1InterleavedLayout);
+
+      OpBuilder builder(spilledOp->getContext());
+      ttcore::DataTypeAttr dataType = ttcore::DataTypeAttr::get(
+          spilledOp->getContext(), l1InterleavedLayout.getDataType());
+      LayoutAttr newLayout = LayoutAttr::get(spilledOp->getContext(),
+                                             l1InterleavedLayout.getLayout());
+      MemoryConfigAttr memConfigAttr = MemoryConfigAttr::get(
+          spilledOp->getContext(), l1InterleavedLayout.getMemLayout(),
+          BufferTypeAttr::get(spilledOp->getContext(), BufferType::L1),
+          utils::createShardSpecIfNeeded(l1InterleavedLayout, deviceGrid));
+
+      builder.setInsertionPointAfter(spilledOp);
+      Location loc = ttmlir::utils::appendLocationSuffix(spilledOp->getLoc(),
+                                                         "_to_l1_interleaved");
+
+      // Save uses, insert ToLayoutOp, reconnect uses
+      llvm::SmallVector<std::pair<Operation *, unsigned>> uses;
+      for (auto &use : spilledOp->getResult(0).getUses()) {
+        uses.emplace_back(use.getOwner(), use.getOperandNumber());
+      }
+
+      Operation *toLayoutOp = builder.create<ToLayoutOp>(
+          loc, newTensorType, spilledOp->getResult(0), newLayout, dataType,
+          memConfigAttr);
+
+      for (auto &[useOp, operandIdx] : uses) {
+        useOp->setOperand(operandIdx, toLayoutOp->getResult(0));
       }
     }
   }

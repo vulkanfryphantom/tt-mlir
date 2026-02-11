@@ -2,12 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttmlir/Dialect/TTNN/Analysis/Conv2dConfigSearchSpace.h"
 #include "ttmlir/Dialect/TTNN/Analysis/OpConfigAttrs.h"
 #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
 #include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
 #include "ttmlir/Dialect/TTNN/Transforms/Passes.h"
+#include "ttmlir/Dialect/TTNN/Utils/Conv2dConfigParams.h"
 #include "ttmlir/Dialect/TTNN/Utils/Utils.h"
 #include "ttmlir/Dialect/TTNN/Validation/OpConstraintValidation.h"
+#include "ttmlir/FunctionTypes.h"
 #include "ttmlir/OpModel/TTNN/SingletonDeviceContext.h"
 #include "ttmlir/Support/Logger.h"
 
@@ -21,6 +24,7 @@
 #include <cassert>
 #include <cstddef>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace mlir::tt::ttnn {
@@ -105,7 +109,15 @@ ToLayoutOp createToLayoutOp(OpBuilder &builder, Location loc,
 // Try fallback configurations for a failed operation
 bool tryFallbacks(Operation *operation,
                   const std::vector<TTNNLayoutAttr> &originalInputLayouts,
-                  const OpConfig &config);
+                  const OpConfig &config, uint32_t maxAttempts = 0);
+
+// Try config fallbacks for Conv2d-like operations
+bool tryConfigFallbacks(Operation *operation,
+                        const std::vector<TTNNLayoutAttr> &originalInputLayouts,
+                        const OpConfig &originalConfig,
+                        uint32_t maxAttempts = 0);
+
+void applyConfigChange(Operation *operation, Conv2dConfigAttr newConfig);
 } // namespace fallbacks
 
 class TTNNOperationValidationAndFallback
@@ -139,6 +151,7 @@ public:
 
     size_t totalOperationsChecked = 0;
     size_t operationsFixed = 0;
+    bool validationFailed = false;
 
     moduleOp->walk([&](func::FuncOp func) {
       func.walk([&](Operation *operation) -> WalkResult {
@@ -165,9 +178,10 @@ public:
             utils::extractInputLayouts(operation);
 
         TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
-                     "Validating operation {} at {} with {} input layouts",
+                     "Validating operation {} at {} with {} input layouts, {} "
+                     "output layout",
                      operation->getName(), operation->getLoc(),
-                     inputLayouts.size());
+                     inputLayouts.size(), config.outputLayout);
 
         // Test original configuration
         op_constraint_validation::ValidationResult originalResult =
@@ -207,15 +221,51 @@ public:
           }
         } else {
           // Try fallback configurations
-          if (fallbacks::tryFallbacks(operation, inputLayouts, config)) {
+          // For OOM errors, try config fallbacks first as they're cheaper (no
+          // ToLayout ops)
+          bool fixed = false;
+          if (originalResult.status ==
+              op_constraint_validation::ValidationStatus::OutOfMemoryError) {
+            TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+                         "OOM error detected, trying config fallbacks first "
+                         "for operation {} at {}",
+                         operation->getName(), operation->getLoc());
+            fixed = fallbacks::tryConfigFallbacks(operation, inputLayouts,
+                                                  config, maxFallbackAttempts);
+          }
+
+          // If config fallbacks didn't work or it wasn't an OOM error, try
+          // layout fallbacks
+          if (!fixed) {
+            fixed = fallbacks::tryFallbacks(operation, inputLayouts, config,
+                                            maxFallbackAttempts);
+          }
+
+          // For non-OOM errors, try config fallbacks as a last resort.
+          // This can help with config-related failures like slice window
+          // misalignment.
+          if (!fixed && originalResult.status !=
+                            op_constraint_validation::ValidationStatus::
+                                OutOfMemoryError) {
+            TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+                         "Trying config fallbacks for non-OOM error (status: "
+                         "{}) at operation {} at {}",
+                         op_constraint_validation::validationStatusToString(
+                             originalResult.status),
+                         operation->getName(), operation->getLoc());
+            fixed = fallbacks::tryConfigFallbacks(operation, inputLayouts,
+                                                  config, maxFallbackAttempts);
+          }
+
+          if (fixed) {
             operationsFixed++;
             TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
                          "Operation {} at {} fixed with fallback configuration",
                          operation->getName(), operation->getLoc());
           } else {
-            operation->emitError()
-                << "OperationValidationAndFallback: Operation failed "
-                   "validation and no fallback configuration worked";
+            emitValidationFailureError(operation, originalResult,
+                                       maxFallbackAttempts);
+            validationFailed = true;
             signalPassFailure();
             return WalkResult::interrupt();
           }
@@ -225,14 +275,41 @@ public:
     });
 
     // Log validation summary
-    TTMLIR_DEBUG(
-        ttmlir::LogComponent::OpValidation,
-        "Operation validation complete: {} operations checked, {} fixed",
-        totalOperationsChecked, operationsFixed);
+    TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+                 "Operation validation {}: {} operations checked{}, {} fixed",
+                 validationFailed ? "FAILED" : "complete",
+                 totalOperationsChecked,
+                 validationFailed ? " before failure" : "", operationsFixed);
 #endif // TTMLIR_ENABLE_OPMODEL
   }
 
 private:
+  // We explicitly include the operation IR in the error message to ensure
+  // visibility across all environments, while automatically added note in
+  // emitError may not always be visible. This helps with debugging validation
+  // failures, as well as the original error message and the maximum fallback
+  // attempts limit.
+  void emitValidationFailureError(
+      Operation *operation,
+      const op_constraint_validation::ValidationResult &originalResult,
+      uint32_t maxAttempts) {
+    std::string opStr;
+    llvm::raw_string_ostream os(opStr);
+    operation->print(os);
+
+    emitError(operation->getLoc())
+        << "OperationValidationAndFallback: Operation " << operation->getName()
+        << " failed validation (original error: "
+        << op_constraint_validation::validationStatusToString(
+               originalResult.status)
+        << (!originalResult.errorMessage.empty()
+                ? " - " + originalResult.errorMessage
+                : "")
+        << "). No fallback configuration worked (tested up to "
+        << std::to_string(maxAttempts) << " combinations)."
+        << "\nOperation IR: " << os.str();
+  }
+
   // Extract OpConfig from operation's IR
   OpConfig extractOpConfigFromIR(Operation *operation) {
     OpConfig config;
@@ -263,7 +340,7 @@ namespace fallbacks {
 
 bool tryFallbacks(Operation *operation,
                   const std::vector<TTNNLayoutAttr> &originalInputLayouts,
-                  const OpConfig &config) {
+                  const OpConfig &config, uint32_t maxAttempts) {
 
   // Extract tensor shapes for all input operands
   std::vector<llvm::ArrayRef<int64_t>> tensorShapes;
@@ -303,23 +380,64 @@ bool tryFallbacks(Operation *operation,
                           /*currentDistance*/ 0.0, allCombinations);
 
   // Sort combinations by total distance (ascending)
+  // Comparator includes full tiebreaker for deterministic ordering
   std::sort(allCombinations.begin(), allCombinations.end(),
             [](const CombinationCandidate &a, const CombinationCandidate &b) {
-              return a.totalDistance < b.totalDistance;
+              if (a.totalDistance != b.totalDistance) {
+                return a.totalDistance < b.totalDistance;
+              }
+              // Tiebreaker: content-based lexicographic comparison for full
+              // determinism across runs when distances are equal
+              for (size_t i = 0; i < a.layouts.size() && i < b.layouts.size();
+                   ++i) {
+                const auto &aLayout = a.layouts[i];
+                const auto &bLayout = b.layouts[i];
+
+                // Compare layout type first (RowMajor before Tile based on enum
+                // order)
+                if (aLayout.getLayout() != bLayout.getLayout()) {
+                  return static_cast<int>(aLayout.getLayout()) <
+                         static_cast<int>(bLayout.getLayout());
+                }
+                if (aLayout.getDataType() != bLayout.getDataType()) {
+                  return static_cast<int>(aLayout.getDataType()) <
+                         static_cast<int>(bLayout.getDataType());
+                }
+                if (aLayout.getBufferType() != bLayout.getBufferType()) {
+                  return static_cast<int>(aLayout.getBufferType()) <
+                         static_cast<int>(bLayout.getBufferType());
+                }
+              }
+              // All layouts match - combinations are equivalent
+              return false;
             });
 
   TTMLIR_DEBUG(ttmlir::LogComponent::Optimizer,
                "Generated {} combinations, testing by distance",
                allCombinations.size());
 
+  // Track failed attempts
+  size_t failedAttempts = 0;
+
   // Test combinations in order of increasing distance
   for (const auto &candidate : allCombinations) {
     auto result = testFallbackCombination(operation, config, candidate.layouts);
 
     if (!result.isSuccess()) {
+      failedAttempts++;
       TTMLIR_TRACE(ttmlir::LogComponent::OpValidation,
                    "Combination failed (status: {}): {}",
                    static_cast<int>(result.status), result.errorMessage);
+
+      // Check if we've exceeded the maximum attempts (if limit is set)
+      if (maxAttempts > 0 &&
+          failedAttempts >= static_cast<size_t>(maxAttempts)) {
+        TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+                     "Reached maximum fallback attempts ({}) for operation {} "
+                     "at {}. Terminating early.",
+                     maxAttempts, operation->getName(), operation->getLoc());
+        return false;
+      }
       continue;
     }
 
@@ -327,8 +445,9 @@ bool tryFallbacks(Operation *operation,
     applyFallbackTransformations(operation, originalInputLayouts,
                                  candidate.layouts, result, config);
     TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
-                 "Found working fallback combination with {} operands",
-                 candidate.layouts.size());
+                 "Found working fallback combination with {} operands after {} "
+                 "failed attempts",
+                 candidate.layouts.size(), failedAttempts);
     return true;
   }
 
@@ -345,7 +464,31 @@ createFallbackTransforms(TTNNLayoutAttr originalLayout,
   // TODO(rpavlovicTT): Expand to more combinations if needed in the future.
   //                    E.g. Bfp8. At the moment we don't create new
   //                    MemoryLayouts as Interleaved should always work.
-  std::vector<TTNNLayoutAttr> fallbackLayouts;
+  // Use set to automatically deduplicate during generation, for case
+  // a target configuration isn't viable e.g. bfp8 and row-major combination
+  // isn't possible. Using std::set instead of std::unordered_set provides
+  // deterministic iteration order for consistent fallback selection.
+  struct TTNNLayoutAttrCompare {
+    bool operator()(const TTNNLayoutAttr &a, const TTNNLayoutAttr &b) const {
+      // Content-based comparison for deterministic ordering across runs
+      // Compare by: Layout -> DataType -> BufferType
+      if (a.getLayout() != b.getLayout()) {
+        return static_cast<int>(a.getLayout()) <
+               static_cast<int>(b.getLayout());
+      }
+      if (a.getDataType() != b.getDataType()) {
+        return static_cast<int>(a.getDataType()) <
+               static_cast<int>(b.getDataType());
+      }
+      if (a.getBufferType() != b.getBufferType()) {
+        return static_cast<int>(a.getBufferType()) <
+               static_cast<int>(b.getBufferType());
+      }
+      // Layouts match - fallbacks are equivalent
+      return false;
+    }
+  };
+  std::set<TTNNLayoutAttr, TTNNLayoutAttrCompare> fallbackLayoutsSet;
 
   // Define the 4 target data types for fallbacks
   std::vector<ttcore::DataType> targetDataTypes = {
@@ -372,28 +515,40 @@ createFallbackTransforms(TTNNLayoutAttr originalLayout,
         // Start with original layout
         TTNNLayoutAttr result = originalLayout;
 
-        // Apply layout transformation if needed
-        if (targetLayout != originalLayout.getLayout()) {
-          result = result.withLayout(targetLayout, tensorShape);
-        }
-
-        // Apply data type transformation if needed
+        // Apply data type transformation first (before layout changes)
+        // This prevents issues where layout changes force incompatible
+        // combinations (e.g., BFP8 requires tile layout, so changing layout to
+        // row-major first would auto-convert back to tile, preventing us from
+        // trying row-major with other data types)
         if (targetDataType != result.getDataType()) {
           auto targetElementType = ttnn::utils::getElementType(
               result.getContext(), result.getLayout(), targetDataType);
           result = result.withElementType(targetElementType, tensorShape);
         }
 
+        // Apply layout transformation if needed (after dtype change)
+        if (targetLayout != result.getLayout()) {
+          result = result.withLayout(targetLayout, tensorShape);
+        }
+
         if (targetBufferType != result.getBufferType()) {
           result = result.withBufferType(targetBufferType);
         }
 
-        fallbackLayouts.push_back(result);
+        fallbackLayoutsSet.insert(result);
       }
     }
   }
 
-  return fallbackLayouts;
+  TTMLIR_TRACE(
+      ttmlir::LogComponent::OpValidation,
+      "Generated {} unique fallback layouts from {} target combinations",
+      fallbackLayoutsSet.size(),
+      targetDataTypes.size() * targetLayouts.size() * targetBufferTypes.size());
+
+  // Convert set to vector for return
+  return std::vector<TTNNLayoutAttr>(fallbackLayoutsSet.begin(),
+                                     fallbackLayoutsSet.end());
 }
 
 // Calculate distance between two data types (lower = more similar)
@@ -448,9 +603,8 @@ double calculateLayoutDistance(Layout from, Layout to) {
     return NO_COST;
   }
 
-  // RowMajor <-> Tile conversion is low cost as it's safer
-  // than changing dtype
-  return LOW_COST;
+  // RowMajor <-> Tile conversion is not cheap since it's not frequently needed
+  return MID_COST;
 }
 
 // Calculate total distance for a layout transformation
@@ -579,6 +733,14 @@ void applyFallbackTransformations(
                               result.actualOutputLayout);
     operation->getResult(0).setType(newResultType);
 
+    // Update the layout attribute for ops that have one (e.g., creation ops).
+    // The layout attribute must match the result type's layout.
+    if (TTNNLayoutOpInterface opWithLayoutIF =
+            mlir::dyn_cast<TTNNLayoutOpInterface>(operation)) {
+      opWithLayoutIF.setLayoutAttr(LayoutAttr::get(
+          operation->getContext(), result.actualOutputLayout.getLayout()));
+    }
+
     // Step 2: Add revert ToLayoutOp to convert back to expected layout for
     // consumers
     applyOutputLayoutRevert(operation, result.actualOutputLayout,
@@ -685,6 +847,223 @@ ToLayoutOp createToLayoutOp(OpBuilder &builder, Location loc,
                                                 targetLayout.getBufferType()),
                             /*shardSpec=*/std::nullopt));
 }
+
+// Try config fallbacks for Conv2d-like operations
+bool tryConfigFallbacks(Operation *operation,
+                        const std::vector<TTNNLayoutAttr> &originalInputLayouts,
+                        const OpConfig &originalConfig, uint32_t maxAttempts) {
+  // Only applicable to operations with Conv2dAttrs
+  if (!std::holds_alternative<Conv2dAttrs>(originalConfig.opSpecificAttrs)) {
+    return false;
+  }
+
+  const auto &conv2dAttrs =
+      std::get<Conv2dAttrs>(originalConfig.opSpecificAttrs);
+
+  // Use existing config or default if none exists
+  Conv2dConfigAttr originalConfigAttr =
+      conv2dAttrs.conv2dConfig.has_value()
+          ? conv2dAttrs.conv2dConfig.value()
+          : Conv2dConfigAttr::get(operation->getContext());
+
+  // Create search spaces for act_block_h_override
+  // L1Full supports 0; DRAM slices don't
+  // TODO(bmalesevic, #6634): Remove when tt-metal backend supports
+  // act_block_h=0 with DRAM slicing
+  Conv2dConfigSearchSpace l1SearchSpace;
+  l1SearchSpace.actBlockHOverride.push_back(0);
+  for (uint32_t val = 1024; val >= 32; val -= 32) {
+    l1SearchSpace.actBlockHOverride.push_back(val);
+  }
+
+  Conv2dConfigSearchSpace dramSearchSpace;
+  for (uint32_t val = 1024; val >= 32; val -= 32) {
+    dramSearchSpace.actBlockHOverride.push_back(val);
+  }
+  // Use Conv2dConfigParams to unset act_block_h_override so the generator
+  // will iterate through the search space values
+  Conv2dConfigParams configParams(originalConfigAttr);
+  configParams.actBlockHOverride = std::nullopt; // Unset this field
+  Conv2dConfigAttr baseConfig =
+      configParams.buildConv2dConfigAttr(operation->getContext());
+
+  // Use the Conv2dConfigGenerator to iterate through configs
+  auto filterOutFn = [](const Conv2dConfigAttr &) { return false; };
+
+  Conv2dConfigAttr workingConfig = nullptr;
+  op_constraint_validation::ValidationResult workingResult;
+
+  // Track failed attempts
+  size_t failedAttempts = 0;
+
+  // Use TypeSwitch to handle both Conv2dOp and ConvTranspose2dOp
+  bool foundConfig =
+      llvm::TypeSwitch<Operation *, bool>(operation)
+          .Case<ttnn::Conv2dOp>([&](ttnn::Conv2dOp convOp) {
+            // Conv2dOp supports all slice configs
+            llvm::SmallVector<Conv2dSliceType> sliceConfigsToTry = {
+                Conv2dSliceType::L1Full, Conv2dSliceType::DramWidth,
+                Conv2dSliceType::DramHeight};
+
+            for (Conv2dSliceType sliceType : sliceConfigsToTry) {
+              // Use l1SearchSpace for L1Full (includes 0), dramSearchSpace for
+              // DRAM slices (excludes 0)
+              const Conv2dConfigSearchSpace &currentSearchSpace =
+                  (sliceType == Conv2dSliceType::L1Full) ? l1SearchSpace
+                                                         : dramSearchSpace;
+
+              auto conv2dSliceConfig = Conv2dSliceConfigAttr::get(
+                  convOp->getContext(), sliceType, 0);
+              convOp.setConv2dSliceConfigAttr(conv2dSliceConfig);
+
+              Conv2dConfigGenerator configGenerator(
+                  &convOp, baseConfig, currentSearchSpace, filterOutFn);
+
+              TTMLIR_TRACE(ttmlir::LogComponent::OpValidation,
+                           "Trying slice config: {} with {} act_block_h values",
+                           stringifyEnum(sliceType),
+                           currentSearchSpace.actBlockHOverride.size());
+
+              // Iterate through generated configs
+              while (Conv2dConfigAttr configAttr =
+                         configGenerator.getNextConfig()) {
+                // Test this config
+                OpConfig testConfig = originalConfig;
+                auto &testConv2dAttrs =
+                    std::get<Conv2dAttrs>(testConfig.opSpecificAttrs);
+                testConv2dAttrs.conv2dConfig = configAttr;
+
+                auto result = testFallbackCombination(operation, testConfig,
+                                                      originalInputLayouts);
+
+                if (result.isSuccess()) {
+                  workingConfig = configAttr;
+                  workingResult = result;
+                  TTMLIR_DEBUG(
+                      ttmlir::LogComponent::OpValidation,
+                      "Found working config with slice type {} after {} "
+                      "failed attempts",
+                      stringifyEnum(sliceType), failedAttempts);
+                  return true;
+                }
+
+                failedAttempts++;
+                TTMLIR_TRACE(ttmlir::LogComponent::OpValidation,
+                             "Config fallback failed (status: {}): {}",
+                             static_cast<int>(result.status),
+                             result.errorMessage);
+
+                // Check if we've exceeded the maximum attempts (if limit is
+                // set)
+                if (maxAttempts > 0 &&
+                    failedAttempts >= static_cast<size_t>(maxAttempts)) {
+                  TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+                               "Reached maximum fallback attempts ({}) for "
+                               "operation {} at {}. Terminating early.",
+                               maxAttempts, operation->getName(),
+                               operation->getLoc());
+                  return false;
+                }
+              }
+            }
+            TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+                         "No working config found after {} failed attempts",
+                         failedAttempts);
+            return false;
+          })
+          // ConvTranspose2dOp doesn't support slice config attribute yet
+          // TODO(bmalesevic, #6639): Move ConvTranspose2dOp to case above when
+          // slice config attribute is supported
+          .Case<ttnn::ConvTranspose2dOp>([&](ttnn::ConvTranspose2dOp convOp) {
+            Conv2dConfigGenerator configGenerator(&convOp, baseConfig,
+                                                  l1SearchSpace, filterOutFn);
+
+            TTMLIR_TRACE(ttmlir::LogComponent::OpValidation,
+                         "Trying config fallback with {} act_block_h values",
+                         l1SearchSpace.actBlockHOverride.size());
+
+            // Iterate through generated configs
+            while (Conv2dConfigAttr configAttr =
+                       configGenerator.getNextConfig()) {
+              // Test this config
+              OpConfig testConfig = originalConfig;
+              auto &testConv2dAttrs =
+                  std::get<Conv2dAttrs>(testConfig.opSpecificAttrs);
+              testConv2dAttrs.conv2dConfig = configAttr;
+
+              auto result = testFallbackCombination(operation, testConfig,
+                                                    originalInputLayouts);
+
+              if (result.isSuccess()) {
+                workingConfig = configAttr;
+                workingResult = result;
+                TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+                             "Found working config after {} failed attempts",
+                             failedAttempts);
+                return true;
+              }
+
+              failedAttempts++;
+              TTMLIR_TRACE(ttmlir::LogComponent::OpValidation,
+                           "Config fallback failed (status: {}): {}",
+                           static_cast<int>(result.status),
+                           result.errorMessage);
+
+              // Check if we've exceeded the maximum attempts (if limit is set)
+              if (maxAttempts > 0 &&
+                  failedAttempts >= static_cast<size_t>(maxAttempts)) {
+                TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+                             "Reached maximum fallback attempts ({}) for "
+                             "operation {} at {}. Terminating early.",
+                             maxAttempts, operation->getName(),
+                             operation->getLoc());
+                return false;
+              }
+            }
+            TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+                         "No working config found after {} failed attempts",
+                         failedAttempts);
+            return false;
+          })
+          .Default([](Operation *) { return false; });
+
+  if (!foundConfig) {
+    return false;
+  }
+
+  if (workingConfig) {
+    // Found a working config, apply it
+    applyConfigChange(operation, workingConfig);
+
+    if (originalConfig.outputLayout &&
+        workingResult.actualOutputLayout != originalConfig.outputLayout) {
+      applyOutputLayoutRevert(operation, workingResult.actualOutputLayout,
+                              originalConfig.outputLayout);
+    }
+
+    TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+                 "Found working config fallback for operation {} at {}",
+                 operation->getName(), operation->getLoc());
+    return true;
+  }
+
+  return false;
+}
+
+// Apply config change to the operation
+void applyConfigChange(Operation *operation, Conv2dConfigAttr newConfig) {
+  if (auto conv2dOp = mlir::dyn_cast<ttnn::Conv2dOp>(operation)) {
+    conv2dOp.setConv2dConfigAttr(newConfig);
+  } else if (auto convTranspose2dOp =
+                 mlir::dyn_cast<ttnn::ConvTranspose2dOp>(operation)) {
+    convTranspose2dOp.setConv2dConfigAttr(newConfig);
+  }
+
+  TTMLIR_DEBUG(ttmlir::LogComponent::OpValidation,
+               "Applied config change to operation {} at {}: new config = {}",
+               operation->getName(), operation->getLoc(), newConfig);
+}
+
 } // namespace fallbacks
 
 } // namespace mlir::tt::ttnn

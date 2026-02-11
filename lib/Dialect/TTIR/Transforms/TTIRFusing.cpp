@@ -6,19 +6,26 @@
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
 #include "ttmlir/Dialect/TTIR/Transforms/Passes.h"
 #include "ttmlir/Dialect/TTIR/Utils/Utils.h"
+#include "ttmlir/Dialect/TTNN/Types/Types.h"
+#include "ttmlir/Dialect/TTNN/Utils/Utils.h"
 #include "ttmlir/Utils.h"
 
 #include "mlir/Analysis/TopologicalSortUtils.h"
+#include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/TypeSwitch.h"
+#include <cstdint>
 
 namespace mlir::tt::ttir {
 #define GEN_PASS_DEF_TTIRFUSING
 #include "ttmlir/Dialect/TTIR/Transforms/Passes.h.inc"
 
 namespace {
+
 // Check if we can fuse conv followed by add into conv with bias.
 // This pattern supports both:
 // 1. Adding bias to conv without bias: conv(x, w) + b -> conv(x, w, b)
@@ -43,34 +50,17 @@ public:
     //  We can do it like this because we already checked that bias has valid
     //  shape.
     if (convOp.getBias()) {
-      bias = utils::createDPSOp<AddOp>(
-          rewriter,
+      bias = rewriter.create<AddOp>(
           ttmlir::utils::appendLocationSuffix(bias.getLoc(), "_bias_add"),
           mlir::cast<RankedTensorType>(bias.getType()), convOp.getBias(), bias);
     }
 
-    if (bias.getDefiningOp() &&
-        !bias.getDefiningOp()->isBeforeInBlock(convOp)) {
-
-      // To move bias before conv, we need to ensure that all operations
-      // in the UD chain are also moved before convOp.
-
-      SetVector<Value> udChain = ttmlir::utils::getUseDefChain(bias);
-      SetVector<Operation *> udChainOps =
-          ttmlir::utils::filterOperations(udChain.getArrayRef());
-      SetVector<Operation *> udChainSorted = topologicalSort(udChainOps);
-
-      for (auto *op : udChainSorted) {
-        if (op->isBeforeInBlock(convOp)) {
-          continue;
-        }
-        op->moveBefore(convOp);
-      }
-    }
+    // Move bias UD chain before conv to keep the ordering of ops.
+    utils::moveUDChainBefore(bias, convOp);
 
     rewriter.modifyOpInPlace(convOp,
                              [&]() { convOp.getBiasMutable().assign(bias); });
-    rewriter.replaceAllOpUsesWith(srcOp, convOp);
+    rewriter.replaceOp(srcOp, convOp);
     // The original conv op will be removed by DCE since it's no longer
     // used.
     return mlir::success();
@@ -85,23 +75,20 @@ private:
     }
 
     size_t outputFeatureDim = 0;
-    if constexpr (std::is_same_v<ConvOpType, Conv2dOp>) {
-      outputFeatureDim = 3;
-    } else if constexpr (std::is_same_v<ConvOpType, ConvolutionOp>) {
-      outputFeatureDim =
-          convOp.getConvolutionLayoutAttr().getOutputFeatureDimension();
+    if constexpr (std::is_same_v<ConvOpType, Conv2dOp> ||
+                  std::is_same_v<ConvOpType, ConvTranspose2dOp> ||
+                  std::is_same_v<ConvOpType, Conv3dOp>) {
+      outputFeatureDim = convOp.getChannelDim();
     } else {
       static_assert(ttmlir::utils::always_false<ConvOpType>(),
                     "Unsupported ConvOpType");
     }
 
-    if (auto bcastOp = bias.getDefiningOp<BroadcastOp>()) {
-      bias = bcastOp.getInput();
-    }
+    bias = mlir::cast<mlir::TypedValue<mlir::RankedTensorType>>(
+        utils::lookThrough<BroadcastOp>(bias));
     auto biasShape = bias.getType().getShape();
     auto outputShape =
-        mlir::cast<mlir::RankedTensorType>(convOp.getOutput().getType())
-            .getShape();
+        mlir::cast<mlir::RankedTensorType>(convOp.getType()).getShape();
 
     if (biasShape.size() != outputShape.size()) {
       return std::nullopt;
@@ -160,10 +147,9 @@ public:
         mlir::cast<ReshapeOp>(*reductionOp.getResult().getUsers().begin());
 
     // Replce old reduction with new reduction with keep_dim=true.
-    utils::replaceOpWithNewDPSOp<ReductionOpTy>(
-        rewriter, reductionOp, reshapeOp.getResult().getType(),
-        reductionOp.getInput(), /*keep_dim=*/rewriter.getBoolAttr(true),
-        reductionOp.getDimArgAttr());
+    rewriter.replaceOpWithNewOp<ReductionOpTy>(
+        reductionOp, reshapeOp.getResult().getType(), reductionOp.getInput(),
+        /*keep_dim=*/rewriter.getBoolAttr(true), reductionOp.getDimArgAttr());
 
     // Reshape will be folded into the new reduction op.
     return mlir::success();
@@ -246,14 +232,9 @@ public:
     // Check if the denominator is a broadcast operation or directly a sum
     // reduce. If broadcast folding has occurred, the broadcast may be
     // eliminated.
-    mlir::Value sumValue = denominator;
     BroadcastOp broadcastOp = denominator.getDefiningOp<BroadcastOp>();
-    if (broadcastOp) {
-      sumValue = broadcastOp.getInput();
-    }
-
     // Check that we have a sum reduce operation with keep_dim=true.
-    auto sumOp = sumValue.getDefiningOp<SumOp>();
+    auto sumOp = utils::findOpThrough<SumOp, BroadcastOp>(denominator);
     if (!sumOp || !sumOp.getKeepDim()) {
       return mlir::failure();
     }
@@ -293,9 +274,9 @@ public:
     int64_t reduceDim = mlir::cast<mlir::IntegerAttr>(reduceDims[0]).getInt();
 
     // Replace div op with new softmax op.
-    utils::replaceOpWithNewDPSOp<SoftmaxOp>(
-        rewriter, divOp, divOp.getResult().getType(), expOp.getInput(),
-        reduceDim, /*numericStable=*/false);
+    rewriter.replaceOpWithNewOp<SoftmaxOp>(divOp, divOp.getType(),
+                                           expOp.getInput(), reduceDim,
+                                           /*numericStable=*/false);
 
     return mlir::success();
   }
@@ -333,14 +314,9 @@ public:
 
     // Check if the subtracted value is a broadcast operation or directly a max.
     // If broadcast folding has occurred, the broadcast may be eliminated.
-    mlir::Value maxValue = subtractedValue;
     BroadcastOp broadcastOp = subtractedValue.getDefiningOp<BroadcastOp>();
-    if (broadcastOp) {
-      maxValue = broadcastOp.getInput();
-    }
-
     // Check if we have a max operation.
-    auto maxOp = maxValue.getDefiningOp<MaxOp>();
+    auto maxOp = utils::findOpThrough<MaxOp, BroadcastOp>(subtractedValue);
     if (!maxOp) {
       return mlir::failure();
     }
@@ -376,8 +352,8 @@ public:
     }
 
     // Replace with numerically stable softmax.
-    utils::replaceOpWithNewDPSOp<SoftmaxOp>(
-        rewriter, softmaxOp, softmaxOp.getResult().getType(), originalInput,
+    rewriter.replaceOpWithNewOp<SoftmaxOp>(
+        softmaxOp, softmaxOp.getResult().getType(), originalInput,
         softmaxOp.getDimension(),
         /*numericStable=*/true);
 
@@ -445,8 +421,7 @@ public:
     }
 
     rewriter.setInsertionPoint(maximumOp);
-    utils::replaceOpWithNewDPSOp<ReluOp>(
-        rewriter, maximumOp, maximumOp.getResult().getType(), input);
+    rewriter.replaceOpWithNewOp<ReluOp>(maximumOp, maximumOp.getType(), input);
 
     return mlir::success();
   }
@@ -488,9 +463,8 @@ public:
     }
 
     // Replace with ReLU6
-    utils::replaceOpWithNewDPSOp<Relu6Op>(rewriter, minimumOp,
-                                          minimumOp.getResult().getType(),
-                                          reluOp.getInput());
+    rewriter.replaceOpWithNewOp<Relu6Op>(
+        minimumOp, minimumOp.getResult().getType(), reluOp.getInput());
     return mlir::success();
   }
 };
@@ -531,8 +505,8 @@ public:
       return mlir::failure();
     }
 
-    auto hardsigmoidOp = utils::createDPSOp<HardsigmoidOp>(
-        rewriter, divOp.getLoc(), input.getType(), input);
+    auto hardsigmoidOp =
+        rewriter.create<HardsigmoidOp>(divOp.getLoc(), input.getType(), input);
 
     rewriter.replaceAllOpUsesWith(divOp, hardsigmoidOp);
 
@@ -558,20 +532,8 @@ public:
   mlir::LogicalResult
   matchAndRewrite(MultiplyOp multiplyOp,
                   mlir::PatternRewriter &rewriter) const final {
-    mlir::Value lhs = multiplyOp.getLhs();
-    mlir::Value rhs = multiplyOp.getRhs();
-
-    // If either operand is a typecast, we want to look through it.
-    if (auto lhsTypecast = lhs.getDefiningOp<TypecastOp>()) {
-      lhs = lhsTypecast.getInput();
-    }
-    if (auto rhsTypecast = rhs.getDefiningOp<TypecastOp>()) {
-      rhs = rhsTypecast.getInput();
-    }
-
-    if (lhs.getType() != rhs.getType()) {
-      return mlir::failure();
-    }
+    mlir::Value lhs = utils::lookThrough<TypecastOp>(multiplyOp.getLhs());
+    mlir::Value rhs = utils::lookThrough<TypecastOp>(multiplyOp.getRhs());
 
     SigmoidOp sigmoidOp = nullptr;
     mlir::Value otherOperand;
@@ -588,24 +550,117 @@ public:
       return mlir::failure();
     }
 
-    if (sigmoidOp.getInput() != otherOperand) {
+    mlir::Value sigmoidInput =
+        utils::lookThrough<TypecastOp>(sigmoidOp.getInput());
+    if (sigmoidInput != otherOperand) {
       return mlir::failure();
     }
 
-    auto inputType = sigmoidOp.getInput().getType();
+    auto inputType = sigmoidInput.getType();
     auto outputType = multiplyOp.getResult().getType();
-    auto siluOp = utils::createDPSOp<SiluOp>(rewriter, multiplyOp->getLoc(),
-                                             inputType, otherOperand);
+    auto siluOp =
+        rewriter.create<SiluOp>(multiplyOp->getLoc(), inputType, otherOperand);
 
     // If multiply inputs and output are typecasted, we need to add a typecast
     // after silu to convert back to the multiply output type.
     if (inputType != outputType) {
-      auto typecastOp = utils::createDPSOp<TypecastOp>(
-          rewriter, multiplyOp->getLoc(), inputType, siluOp.getResult());
+      auto typecastOp = rewriter.create<TypecastOp>(
+          multiplyOp->getLoc(), outputType, siluOp.getResult());
       rewriter.replaceAllOpUsesWith(multiplyOp, typecastOp);
     } else {
       rewriter.replaceAllOpUsesWith(multiplyOp, siluOp);
     }
+    return mlir::success();
+  }
+};
+
+std::optional<mlir::Value> matchNumericallyStableSoftplus(mlir::Value op) {
+  // common utility to match the numerically stable softplus
+  // NumericallyStableSoftplus = where[cond, x, ln(1 + e^x)]
+  WhereOp whereOp = op.getDefiningOp<WhereOp>();
+  if (!whereOp || !whereOp->hasOneUse()) {
+    return std::nullopt;
+  }
+  auto softplusInput = whereOp.getSecond();
+
+  // [cond, x, ln(1 + e^x)]
+  Log1pOp log1pOp = whereOp.getThird().getDefiningOp<Log1pOp>();
+  if (!log1pOp || !log1pOp->hasOneUse()) {
+    return std::nullopt;
+  }
+
+  GreaterThanOp gtOp = whereOp.getFirst().getDefiningOp<GreaterThanOp>();
+  if (!gtOp) {
+    return std::nullopt;
+  }
+
+  if (gtOp.getLhs() != softplusInput) {
+    return std::nullopt;
+  }
+
+  ExpOp expOp = log1pOp.getInput().getDefiningOp<ExpOp>();
+  if (!expOp || !expOp->hasOneUse()) {
+    return std::nullopt;
+  }
+
+  if (softplusInput != expOp.getInput()) {
+    return std::nullopt;
+  }
+
+  return softplusInput;
+}
+
+// Mish Fusion Pattern
+class MishFusingPattern : public mlir::OpRewritePattern<MultiplyOp> {
+  using mlir::OpRewritePattern<MultiplyOp>::OpRewritePattern;
+
+public:
+  // Match Pattern -  mish(x) = x * tanh(Softplus(x))
+  // where, Softplus(x) = x > C? x : ln(1 + e^x) (numerically stable variant of
+  // softplus(x)) Because for very large x, (1 + e^x) ~ e^x ln(e^x) = x
+  mlir::LogicalResult
+  matchAndRewrite(MultiplyOp multiplyOp,
+                  mlir::PatternRewriter &rewriter) const final {
+    mlir::Value lhs = utils::lookThrough<TypecastOp>(multiplyOp.getLhs());
+    mlir::Value rhs = utils::lookThrough<TypecastOp>(multiplyOp.getRhs());
+
+    // Match multiply(x, tanh(softplus(x))) and
+    // multiply(tanh(softplus(x)), x)
+    mlir::Value originalInput;
+    TanhOp tanhOp = nullptr;
+    if (auto lhsTanhOp = lhs.getDefiningOp<TanhOp>()) {
+      tanhOp = lhsTanhOp;
+      originalInput = rhs;
+    } else if (auto rhsTanhOp = rhs.getDefiningOp<TanhOp>()) {
+      tanhOp = rhsTanhOp;
+      originalInput = lhs;
+    }
+
+    if (!tanhOp || !tanhOp->hasOneUse()) {
+      return mlir::failure();
+    }
+
+    // Check if tanh's input is softplus
+    auto softplusInput = matchNumericallyStableSoftplus(tanhOp.getInput());
+    if (!softplusInput || *softplusInput != originalInput) {
+      return mlir::failure();
+    }
+
+    auto inputType = originalInput.getType();
+    auto outputType = multiplyOp.getResult().getType();
+    auto mishOp =
+        rewriter.create<MishOp>(multiplyOp.getLoc(), inputType, originalInput);
+
+    // If multiply inputs and output are typecasted, we need to add a typecast
+    // after mish to convert it back to the original multiply Op's output type.
+    if (inputType != outputType) {
+      auto typecastOp = rewriter.create<TypecastOp>(
+          multiplyOp->getLoc(), outputType, mishOp.getResult());
+      rewriter.replaceOp(multiplyOp, typecastOp.getResult());
+    } else {
+      rewriter.replaceOp(multiplyOp, mishOp.getResult());
+    }
+
     return mlir::success();
   }
 };
@@ -659,23 +714,8 @@ public:
     // Reshape scale to match weight dimensions and pre-multiply weights.
     Value reshapedScale = createReshapedScale(rewriter, scaleValue, convOp);
 
-    // Get UD chain starting from the reshaped scale. This chain will be
-    // moved before the convOp to ensure that weight scale can be
-    // const-evaled.
-    SetVector<Value> udChain = ttmlir::utils::getUseDefChain(reshapedScale);
-    SetVector<Operation *> udChainOps =
-        ttmlir::utils::filterOperations(udChain.getArrayRef());
-    SetVector<Operation *> udChainSorted = topologicalSort(udChainOps);
-
-    // We are not moving ops in UD chain that are already before the conv, as
-    // they could have descendants that are also before conv but are not in
-    // the UD chain.
-    for (auto *op : udChainSorted) {
-      if (op->isBeforeInBlock(convOp)) {
-        continue;
-      }
-      op->moveBefore(convOp);
-    }
+    // Move scale UD chain before conv to keep the ordering of ops.
+    utils::moveUDChainBefore(reshapedScale, convOp);
 
     rewriter.setInsertionPoint(convOp);
 
@@ -772,30 +812,29 @@ private:
     return true;
   }
 
-  // Scale must have rank 4 and size 1 in all dimensions except the output
+  // Scale must have rank 4/5 and size 1 in all dimensions except the output
   // feature dim.
   // For Conv2dOp: shape (1, 1, 1, out_channels)
-  // For ConvolutionOp: depends on the convolution layout attribute
+  // For Conv3dOp: shape (1, 1, 1, 1, out_channels)
   static bool hasValidScaleShape(ConvOpType convOp,
                                  RankedTensorType scaleType) {
-    if (!scaleType || scaleType.getRank() != 4) {
+    const int64_t expectedRank = std::is_same_v<ConvOpType, Conv3dOp> ? 5 : 4;
+    if (!scaleType || scaleType.getRank() != expectedRank) {
       return false;
     }
 
     size_t outputFeatureDim = 0;
-    if constexpr (std::is_same_v<ConvOpType, Conv2dOp>) {
-      outputFeatureDim = 3;
-    } else if constexpr (std::is_same_v<ConvOpType, ConvolutionOp>) {
-      outputFeatureDim =
-          convOp.getConvolutionLayoutAttr().getOutputFeatureDimension();
+    if constexpr (std::is_same_v<ConvOpType, Conv2dOp> ||
+                  std::is_same_v<ConvOpType, ConvTranspose2dOp> ||
+                  std::is_same_v<ConvOpType, Conv3dOp>) {
+      outputFeatureDim = convOp.getChannelDim();
     } else {
       static_assert(ttmlir::utils::always_false<ConvOpType>(),
                     "Unsupported ConvOpType");
     }
 
     auto outputShape =
-        mlir::cast<mlir::RankedTensorType>(convOp.getOutput().getType())
-            .getShape();
+        mlir::cast<mlir::RankedTensorType>(convOp.getType()).getShape();
 
     for (auto [dim, dimSize] : llvm::enumerate(scaleType.getShape())) {
       if (dim == outputFeatureDim && dimSize != outputShape[outputFeatureDim]) {
@@ -817,7 +856,6 @@ private:
   // it has the output feature dimension at the kernel output feature dimension
   // to match the weight layout.
   // For Conv2dOp: shape (out_channels, 1, 1, 1) from (1, 1, 1, out_channels)
-  // For ConvolutionOp: depends on the convolution layout attribute
   //
   // In case of 2 we need to add reshape operation to the input of the of bcast
   // and then we create new broadcast operation with the new reshaped scale
@@ -842,19 +880,19 @@ private:
 
     // Create a new shape to match weight layout.
     llvm::SmallVector<int64_t> newShape(scaleType.getShape());
-    assert(newShape.size() == 4 &&
-           "Scale tensor must have 4 dimensions for reshaping.");
+    const size_t expectedRank = std::is_same_v<ConvOpType, Conv3dOp> ? 5 : 4;
+    assert(newShape.size() == expectedRank &&
+           "Scale tensor must have expected rank for reshaping.");
 
     size_t outputFeatureDim = 0;
     size_t kernelOutputFeatureDim = 0;
-    if constexpr (std::is_same_v<ConvOpType, Conv2dOp>) {
-      outputFeatureDim = 3;
+    if constexpr (std::is_same_v<ConvOpType, Conv2dOp> ||
+                  std::is_same_v<ConvOpType, Conv3dOp>) {
+      outputFeatureDim = convOp.getChannelDim();
       kernelOutputFeatureDim = 0;
-    } else if constexpr (std::is_same_v<ConvOpType, ConvolutionOp>) {
-      outputFeatureDim =
-          convOp.getConvolutionLayoutAttr().getOutputFeatureDimension();
-      kernelOutputFeatureDim =
-          convOp.getConvolutionLayoutAttr().getKernelOutputFeatureDimension();
+    } else if constexpr (std::is_same_v<ConvOpType, ConvTranspose2dOp>) {
+      outputFeatureDim = convOp.getChannelDim();
+      kernelOutputFeatureDim = 1;
     } else {
       static_assert(ttmlir::utils::always_false<ConvOpType>(),
                     "Unsupported ConvOpType");
@@ -867,9 +905,10 @@ private:
     llvm::SmallVector<int32_t> newShapeI32(newShape.begin(), newShape.end());
 
     // Create the reshape operation.
-    auto reshapedScale = ttir::utils::createDPSOp<ttir::ReshapeOp>(
-        rewriter, ttmlir::utils::appendLocationSuffix(loc, "_reshape"),
-        newShape, scaleType.getElementType(), scaleType.getEncoding(),
+    auto reshapedScale = rewriter.create<ttir::ReshapeOp>(
+        ttmlir::utils::appendLocationSuffix(loc, "_reshape"),
+        RankedTensorType::get(newShape, scaleType.getElementType(),
+                              scaleType.getEncoding()),
         reshapeInput, rewriter.getI32ArrayAttr(newShapeI32));
 
     // If scale value is not a broadcast operation we can return reshapedScale.
@@ -882,9 +921,8 @@ private:
     SmallVector<int64_t> broadcastDims =
         ttmlir::utils::getBroadcastDimensions<int64_t>(
             reshapedScale.getType().getShape(), weightType.getShape());
-    return ttir::utils::createDPSOp<ttir::BroadcastOp>(
-        rewriter, scaleValue.getLoc(), weightType, reshapedScale,
-        broadcastDims);
+    return rewriter.create<ttir::BroadcastOp>(scaleValue.getLoc(), weightType,
+                                              reshapedScale, broadcastDims);
   }
 
   /// Create pre-multiplied weights.
@@ -892,8 +930,8 @@ private:
                                    Location loc, Value weightValue,
                                    Value reshapedScale) {
     // Create a multiplication of the weights by the reshaped scale.
-    return utils::createDPSOp<MultiplyOp>(
-        rewriter, ttmlir::utils::appendLocationSuffix(loc, "_multiply"),
+    return rewriter.create<MultiplyOp>(
+        ttmlir::utils::appendLocationSuffix(loc, "_multiply"),
         mlir::cast<RankedTensorType>(weightValue.getType()), weightValue,
         reshapedScale);
   }
@@ -902,8 +940,7 @@ private:
                                 Value biasValue, ConvOpType convOp,
                                 Value scaleValue) {
     // Create a multiplication of the bias by the scale.
-    return utils::createDPSOp<MultiplyOp>(
-        rewriter,
+    return rewriter.create<MultiplyOp>(
         ttmlir::utils::appendLocationSuffix(biasValue.getLoc(),
                                             "_bias_multiply"),
         mlir::cast<RankedTensorType>(biasValue.getType()), biasValue,
@@ -983,7 +1020,8 @@ public:
 
     // Used only paired with convolution
     auto *definingOp = batchNormOp.getOperand().getDefiningOp();
-    if (!definingOp || (!isa<Conv2dOp, ConvolutionOp>(definingOp)) ||
+    if (!definingOp ||
+        (!isa<Conv2dOp>(definingOp) && !isa<ConvTranspose2dOp>(definingOp)) ||
         !definingOp->hasOneUse()) {
       return mlir::failure();
     }
@@ -1019,23 +1057,22 @@ public:
         loc, scalarType, rewriter.getF32FloatAttr(epsilon.convertToFloat()));
 
     // variance + epsilon
-    auto variancePlusEpsilon = utils::createDPSOp<AddOp>(
-        rewriter, loc, variance.getType(), variance, epsilonTensor);
+    auto variancePlusEpsilon = rewriter.create<AddOp>(loc, variance.getType(),
+                                                      variance, epsilonTensor);
 
     // std = sqrt(variance + epsilon)
-    auto std = utils::createDPSOp<SqrtOp>(rewriter, loc, variance.getType(),
-                                          variancePlusEpsilon);
+    auto std =
+        rewriter.create<SqrtOp>(loc, variance.getType(), variancePlusEpsilon);
     // alpha = scale / std
-    auto alpha =
-        utils::createDPSOp<DivOp>(rewriter, loc, scale.getType(), scale, std);
+    auto alpha = rewriter.create<DivOp>(loc, scale.getType(), scale, std);
 
     // alphaMean = alpha * mean
-    auto alphaMean = utils::createDPSOp<MultiplyOp>(
-        rewriter, loc, mean.getType(), mean, alpha);
+    auto alphaMean =
+        rewriter.create<MultiplyOp>(loc, mean.getType(), mean, alpha);
 
     // beta = offset - alphaMean
-    auto beta = utils::createDPSOp<SubtractOp>(rewriter, loc, offset.getType(),
-                                               offset, alphaMean);
+    auto beta =
+        rewriter.create<SubtractOp>(loc, offset.getType(), offset, alphaMean);
 
     // Reshape alpha and beta along the specified dimension to match the input
     // shape: for dimension = 3 and input shape (N, H, W, C), reshape from (C)
@@ -1050,10 +1087,11 @@ public:
       reshapeShape[dimension] = alpha.getType().getShape()[0];
       SmallVector<int32_t> reshapeShapeI32(reshapeShape.begin(),
                                            reshapeShape.end());
-      alphaReshaped = utils::createDPSOp<ReshapeOp>(
-          rewriter, loc, reshapeShape, alpha.getType().getElementType(),
-          alpha.getType().getEncoding(), alpha,
-          rewriter.getI32ArrayAttr(reshapeShapeI32));
+      alphaReshaped = rewriter.create<ReshapeOp>(
+          loc,
+          RankedTensorType::get(reshapeShape, alpha.getType().getElementType(),
+                                alpha.getType().getEncoding()),
+          alpha, rewriter.getI32ArrayAttr(reshapeShapeI32));
     }
 
     if (beta.getType().getRank() != 4) {
@@ -1061,18 +1099,18 @@ public:
       reshapeShape[dimension] = beta.getType().getShape()[0];
       SmallVector<int32_t> reshapeShapeI32(reshapeShape.begin(),
                                            reshapeShape.end());
-      betaReshaped = utils::createDPSOp<ReshapeOp>(
-          rewriter, loc, reshapeShape, beta.getType().getElementType(),
-          beta.getType().getEncoding(), beta,
-          rewriter.getI32ArrayAttr(reshapeShapeI32));
+      betaReshaped = rewriter.create<ReshapeOp>(
+          loc,
+          RankedTensorType::get(reshapeShape, beta.getType().getElementType(),
+                                beta.getType().getEncoding()),
+          beta, rewriter.getI32ArrayAttr(reshapeShapeI32));
     }
 
     // alpha * x
-    auto scaled = utils::createDPSOp<MultiplyOp>(rewriter, loc, input.getType(),
-                                                 input, alphaReshaped);
+    auto scaled =
+        rewriter.create<MultiplyOp>(loc, input.getType(), input, alphaReshaped);
     // alpha * x + beta
-    auto result = utils::createDPSOp<AddOp>(rewriter, loc, resultType, scaled,
-                                            betaReshaped);
+    auto result = rewriter.create<AddOp>(loc, resultType, scaled, betaReshaped);
 
     rewriter.replaceOp(batchNormOp, result);
 
@@ -1080,262 +1118,170 @@ public:
   }
 };
 
-class CacheFillUpdatePattern : public mlir::OpRewritePattern<ScatterOp> {
-  using mlir::OpRewritePattern<ScatterOp>::OpRewritePattern;
+// Fuses the sum of two convolutions into a single convolution:
+//   conv2d(x, w1, b1) + conv2d(x, w2, b2)
+//   ->  conv2d(x, w1 + padded_w2, b1 + b2)
+//
+// Implements the RepVGG pattern where:
+//   - w1 is a 3x3 kernel with padding 1
+//   - w2 is a 1x1 kernel with padding 0
+//   - padded_w2 is w2 padded to 3x3 with 0s
+//   - Both convolutions share the same input, stride, dilation, and groups
+//
+// This pattern was is used in YOLOv9.
+class RepVGGConvSumFusionPattern : public mlir::OpRewritePattern<AddOp> {
+  using mlir::OpRewritePattern<AddOp>::OpRewritePattern;
 
 public:
-  /// Pattern: scatter(input, indices, updates)
-  ///
-  /// This pattern detects when a ScatterOp is used as a fill/update for a
-  /// cache. We check for its input, indices, and update tensors to ensure they
-  /// match the expected cache fill/update pattern.
-  ///
-  /// Input pattern:
-  ///   %result = scatter(%cache, %indices, %updates)
-  ///   - Given a cache with shape (B, N, M, H) and a updates tensor with shape
-  ///   (B, N, S, H), the indices tensor represents the index where each element
-  ///   in %updates should placed in the %cache.
-  ///   - %indices can be tracked back to the function's cachePositions input
-  ///   that represents the indices of the cache to fill/update.
-  /// Output pattern:
-  ///   %result = fillCacheOp(%cache, %updates)
-  ///   or (if S == 1)
-  ///   %result = updateCacheOp(%cache, %updates, %update_index)
   mlir::LogicalResult
-  matchAndRewrite(ScatterOp scatterOp,
-                  mlir::PatternRewriter &rewriter) const final {
-    auto CachePositions = getCacheUpdatePositions(scatterOp);
-    if (!CachePositions) {
+  matchAndRewrite(AddOp addOp, mlir::PatternRewriter &rewriter) const final {
+    auto components = getConvPair(addOp);
+    if (!components) {
       return mlir::failure();
     }
 
-    auto cacheUpdateInputType =
-        mlir::cast<RankedTensorType>((*CachePositions).getType());
-    auto cacheUpdateInputShape = cacheUpdateInputType.getShape();
-    if (cacheUpdateInputShape.size() != 1) {
-      return mlir::failure();
-    }
+    Conv2dOp conv3x3 = components->first;
+    Conv2dOp conv1x1 = components->second;
 
-    auto cache = scatterOp.getInput();
-    auto updates = scatterOp.getUpdate();
+    auto paddedWeight = createPaddedWeight(rewriter, conv1x1);
 
-    int32_t batchSize = cache.getType().getShape()[0];
+    rewriter.setInsertionPoint(conv3x3);
+    addWeight(rewriter, conv3x3, paddedWeight);
+    addBias(rewriter, conv3x3, conv1x1);
 
-    // If the cachePositions tensor has more than one element we assume it
-    // represents a set of aranged indices (0, cachePositions.size), so we
-    // replace it with FillCacheOp. If the tensor has only one element, we
-    // assume it represents the update index for UpateCacheOp.
-    RankedTensorType updatesType = updates.getType();
-    if (cacheUpdateInputShape[0] != 1) {
-      // Fill cache requires that each batch is filled separately. So, we will
-      // insert a FillCacheOp for each batch. This requires slicing out each
-      // batch.
-
-      if (batchSize > 1) {
-
-        for (int32_t batchOffset = 0; batchOffset < batchSize; batchOffset++) {
-          auto batchOffsetAttr = rewriter.getI32IntegerAttr(batchOffset);
-
-          // Slice starts at the batch offset for the batch dim, and starts at 0
-          // for all other dims.
-          SmallVector<int32_t> sliceStarts = {batchOffset, 0, 0, 0};
-
-          // Slice ends at the dim size for every dim, except the batch dim
-          // where the slice ends at batch offset + 1.
-          SmallVector<int32_t> sliceEnds = SmallVector<int32_t>(
-              updatesType.getShape().begin(), updatesType.getShape().end());
-          sliceEnds[0] = batchOffset + 1;
-
-          // Slice steps is 1 for every dim as we do not wish to skip any
-          SmallVector<int32_t> sliceSteps = {1, 1, 1, 1};
-
-          // Slice output shape is the same as the fill value shape, except the
-          // batch dim is 1 since we sliced out a single batch.
-          SmallVector<int64_t> sliceOutputShape(updatesType.getShape());
-          sliceOutputShape[0] = 1;
-
-          // Encoding should not be set when this pass is run. Guard against it.
-          assert(!updatesType.getEncoding());
-
-          RankedTensorType slicedUpdatesType = RankedTensorType::get(
-              sliceOutputShape, updatesType.getElementType(), nullptr);
-
-          // Create slice op.
-          auto slicedUpdates = ttir::utils::createDPSOp<SliceStaticOp>(
-              rewriter, scatterOp.getLoc(), slicedUpdatesType, updates,
-              rewriter.getI32ArrayAttr(sliceStarts),
-              rewriter.getI32ArrayAttr(sliceEnds),
-              rewriter.getI32ArrayAttr(sliceSteps));
-          // create fill cache op for this batch.
-          cache = rewriter.create<FillCacheOp>(
-              scatterOp.getLoc(),
-              scatterOp.getResult().getType(), // Result type
-              cache,                           // Cache tensor
-              slicedUpdates,                   // Updates tensor
-              batchOffsetAttr                  // Batch offset
-          );
-        }
-      } else {
-        cache = rewriter.create<FillCacheOp>(
-            scatterOp.getLoc(), scatterOp.getResult().getType(), // Result type
-            cache,                                               // Cache tensor
-            updates, // Updates tensor
-            0        // Batch offset
-        );
-      }
-    } else {
-      // Unlike ttnn.fill_cache, we can perform ttnn.update_cache on the entire
-      // batch at once. However this requires that the fill value is in the form
-      // [1, num_heads, B, head_size]. So, we must permute the updates tensor to
-      // this shape.
-      if (batchSize > 1) {
-        SmallVector<int64_t> permutedShape = ttmlir::utils::applyPermutation(
-            updatesType.getShape(), {2, 1, 0, 3});
-
-        // Encoding should not be set when this pass is run. Guard against it.
-        assert(!updatesType.getEncoding());
-        RankedTensorType permutedUpdatesType = RankedTensorType::get(
-            permutedShape, updatesType.getElementType(), nullptr);
-        updates = ttir::utils::createDPSOp<PermuteOp>(
-            rewriter, scatterOp.getLoc(), permutedUpdatesType, updates,
-            rewriter.getDenseI64ArrayAttr({2, 1, 0, 3}));
-      }
-      cache = rewriter.create<UpdateCacheOp>(
-          scatterOp.getLoc(),
-          scatterOp.getResult().getType(), // Result type
-          cache,                           // Cache tensor
-          updates,                         // Updates tensor
-          *CachePositions,                 // Cache Idx
-          0                                // Batch offset
-      );
-    }
-
-    rewriter.replaceOp(scatterOp, cache);
+    rewriter.replaceOp(addOp, conv3x3);
 
     return mlir::success();
   }
 
 private:
-  // Check if the scatter op is a cache fill/update, and track the
-  // cachePositions input tensor if it is.
-  //
-  // We are looking for:
-  // %result = "ttir.scatter"(%cache, %indices, %updates)
-  // Where:
-  //    1. %cache and %updates are 4D tensors who's shape match except on the
-  //    3rd dimension,
-  //       (B, N, M, H) and (B, N, S, H) respectively, M being the max cache
-  //       length and S being the sequence length of the update.
-  //    2. %indices comes from a block argument representing the cachePositions
-  //    tensor.
-  static std::optional<mlir::Value>
-  getCacheUpdatePositions(ttir::ScatterOp scatterOp) {
-    // Check that the scatter op inputs represent a cache fill/update:
-    //    1. The input is a 4D (B, N, M, H)
-    //    2. The update tensor is a 4D tensor (B, N, S, H)
-    //    3. The scatter indices is either a 1D equivalent tensor or 5D index
-    //       grid tensor (B, N, S, H, 4). Both can be tracked to a block
-    //       argument representing the cachePositions input.
-    auto scatterIndices = scatterOp.getScatterIndices();
-    ArrayRef<int64_t> inputShape =
-        mlir::cast<RankedTensorType>(scatterOp.getInput().getType()).getShape();
-    ArrayRef<int64_t> scatterIdxShape =
-        mlir::cast<RankedTensorType>(scatterIndices.getType()).getShape();
-    ArrayRef<int64_t> updateShape =
-        mlir::cast<RankedTensorType>(scatterOp.getUpdate().getType())
-            .getShape();
-    if (inputShape.size() != 4 || updateShape.size() != 4) {
+  static std::optional<std::pair<Conv2dOp, Conv2dOp>> getConvPair(AddOp addOp) {
+    auto lhs = addOp.getLhs();
+    auto rhs = addOp.getRhs();
+
+    auto lhsConv = lhs.getDefiningOp<Conv2dOp>();
+    auto rhsConv = rhs.getDefiningOp<Conv2dOp>();
+
+    if (!lhsConv || !rhsConv) {
       return std::nullopt;
     }
 
-    if (!(inputShape[0] == updateShape[0] && inputShape[1] == updateShape[1] &&
-          inputShape[3] == updateShape[3])) {
+    if (!lhsConv->hasOneUse() || !rhsConv->hasOneUse()) {
       return std::nullopt;
     }
 
-    int cacheUpdateSize = updateShape[2];
-
-    bool effectively1D = isEffectively1D(scatterIdxShape);
-    if (effectively1D &&
-        ttmlir::utils::volume(scatterIdxShape) != cacheUpdateSize) {
+    if (lhsConv.getInput() != rhsConv.getInput()) {
       return std::nullopt;
     }
 
-    bool isIndexGrid =
-        (scatterIdxShape.size() == 5 && scatterIdxShape[0] == inputShape[0] &&
-         scatterIdxShape[1] == inputShape[1] &&
-         scatterIdxShape[2] == cacheUpdateSize &&
-         scatterIdxShape[3] == inputShape[3] && scatterIdxShape[4] == 4);
-
-    // Check that scatter indices is either a 1D cache positions tensor or a 5D
-    // index grid.
-    if (!effectively1D && !isIndexGrid) {
-      return std::nullopt;
+    if (isRepVGGConvPair(lhsConv, rhsConv)) {
+      return std::make_pair(lhsConv, rhsConv);
     }
-
-    // The cachePositions tensor is expected to be a 1D blockargument tensor
-    // with the same size as the cache update size.
-    auto useDefChain = ttmlir::utils::getUseDefChain(scatterIndices);
-    auto blockArgs =
-        ttmlir::utils::filterBlockArguments(useDefChain.getArrayRef());
-    for (auto blockArg : blockArgs) {
-      // Check if the block argument is a cachePositions input.
-      auto argTensorShape =
-          mlir::cast<RankedTensorType>(blockArg.getType()).getShape();
-      effectively1D = isEffectively1D(argTensorShape);
-      if (!effectively1D) {
-        continue;
-      }
-      if (ttmlir::utils::volume(argTensorShape) == cacheUpdateSize) {
-        // We found the cachePositions input tensor.
-        return blockArg;
-      }
+    if (isRepVGGConvPair(rhsConv, lhsConv)) {
+      return std::make_pair(rhsConv, lhsConv);
     }
-
     return std::nullopt;
   }
 
-  static bool isEffectively1D(ArrayRef<int64_t> shape) {
-    return llvm::count_if(shape, [](int64_t dim) { return dim != 1; }) <= 1;
+  // Checks if the two convolutions match the RepVGG conv sum pattern:
+  // - First has 3x3 kernel with padding 1
+  // - Second has 1x1 kernel with padding 0
+  // - They must have the same stride, dilation, and groups
+  static bool isRepVGGConvPair(Conv2dOp conv1, Conv2dOp conv2) {
+    if (!hasKernelShape(conv1, 3, 3) || !hasKernelShape(conv2, 1, 1)) {
+      return false;
+    }
+    if (!hasPaddingValues(conv1, 1) || !hasPaddingValues(conv2, 0)) {
+      return false;
+    }
+    if (conv1.getStride() != conv2.getStride() ||
+        conv1.getDilation() != conv2.getDilation() ||
+        conv1.getGroups() != conv2.getGroups()) {
+      return false;
+    }
+    return true;
   }
-};
 
-class PadPoolingFusionPattern : public mlir::OpRewritePattern<PoolingOp> {
-public:
-  using mlir::OpRewritePattern<PoolingOp>::OpRewritePattern;
+  static bool hasKernelShape(Conv2dOp conv, int64_t kH, int64_t kW) {
+    auto shape = conv.getWeight().getType().getShape();
+    return shape.size() == 4 && shape[2] == kH && shape[3] == kW;
+  }
 
-  mlir::LogicalResult
-  matchAndRewrite(PoolingOp op, mlir::PatternRewriter &rewriter) const final {
-    PadOp padToCompare;
-    SmallVector<Value> newInputs;
-    for (Value value : op.getInputs()) {
-      PadOp padOp = value.getDefiningOp<PadOp>();
-      if (!padOp) {
-        return failure();
-      }
-      if (!padToCompare) {
-        padToCompare = padOp;
-      }
-
-      if (padOp.getPadding() != padToCompare.getPadding()) {
-        return failure();
-      }
-      newInputs.push_back(padOp.getInput());
+  static bool hasPaddingValues(Conv2dOp conv, int32_t padValue) {
+    auto padding = conv.getPadding();
+    if (auto denseAttr = llvm::dyn_cast<DenseI32ArrayAttr>(padding)) {
+      auto paddingValues = denseAttr.asArrayRef();
+      return llvm::all_of(paddingValues,
+                          [padValue](int32_t v) { return v == padValue; });
     }
-
-    ArrayRef<int32_t> padding = padToCompare.getPadding();
-    SmallVector<int64_t> newPadding;
-    // We add the padding of the input to the ops current padding
-    // in the event the current PoolingOp already has non-zero padding
-    for (const auto [a, b] : llvm::zip_equal(padding, op.getPadding())) {
-      newPadding.push_back(a + b);
+    if (auto i32Attr = llvm::dyn_cast<IntegerAttr>(padding)) {
+      return i32Attr.getInt() == padValue;
     }
-    rewriter.modifyOpInPlace(op, [&]() {
-      op.getInputsMutable().assign(newInputs);
-      op.setPadding(newPadding);
-    });
+    return false;
+  }
 
-    return success();
+  // Creates a padded weight by padding the 1x1 weight to 3x3.
+  static Value createPaddedWeight(mlir::PatternRewriter &rewriter,
+                                  Conv2dOp conv) {
+    auto weight1x1 = conv.getWeight();
+    auto weight1x1Type = mlir::cast<RankedTensorType>(weight1x1.getType());
+    auto weight1x1Shape = weight1x1Type.getShape();
+
+    // Create new shape for 3x3 weight: (N, C, 3, 3)
+    SmallVector<int64_t> weight3x3Shape = {weight1x1Shape[0], weight1x1Shape[1],
+                                           3, 3};
+    auto weight3x3Type =
+        RankedTensorType::get(weight3x3Shape, weight1x1Type.getElementType(),
+                              weight1x1Type.getEncoding());
+
+    // Pad the 1x1 weight to 3x3 by adding zeros around it
+    SmallVector<int32_t> paddingValues = {0, 0, 0, 0, 1, 1, 1, 1};
+    return rewriter.create<PadOp>(
+        ttmlir::utils::appendLocationSuffix(conv.getLoc(), "_pad"),
+        weight3x3Type, weight1x1, rewriter.getDenseI32ArrayAttr(paddingValues),
+        rewriter.getF32FloatAttr(0.0));
+  }
+
+  // Modifies conv to use a combined weight created by adding the additional
+  // weight to the existing weight from conv.
+  static void addWeight(mlir::PatternRewriter &rewriter, Conv2dOp conv,
+                        Value additionalWeight) {
+    auto existingWeight = conv.getWeight();
+    assert(existingWeight.getType() == additionalWeight.getType() &&
+           "Expected same weight type");
+
+    // Move additional weight UD chain before conv to ensure it is before addOp.
+    utils::moveUDChainBefore(additionalWeight, conv);
+
+    auto combinedWeight = rewriter.create<AddOp>(
+        ttmlir::utils::appendLocationSuffix(conv.getLoc(), "_weight_add"),
+        existingWeight.getType(), additionalWeight, existingWeight);
+    rewriter.modifyOpInPlace(
+        conv, [&]() { conv.getWeightMutable().assign(combinedWeight); });
+  }
+
+  // Modifies conv1 to use a combined bias created by adding bias2 to bias1. If
+  // only conv2 has bias, assigns it to conv1.
+  static void addBias(mlir::PatternRewriter &rewriter, Conv2dOp conv1,
+                      Conv2dOp conv2) {
+    auto bias1 = conv1.getBias();
+    auto bias2 = conv2.getBias();
+
+    if (bias1 && bias2) {
+      assert(bias1.getType() == bias2.getType() && "Expected same bias type");
+
+      // Move bias2 UD chain before conv1 to ensure it is before addOp.
+      utils::moveUDChainBefore(bias2, conv1);
+
+      auto combinedBias = rewriter.create<AddOp>(
+          ttmlir::utils::appendLocationSuffix(conv1.getLoc(), "_bias_add"),
+          bias1.getType(), bias1, bias2);
+      rewriter.modifyOpInPlace(
+          conv1, [&]() { conv1.getBiasMutable().assign(combinedBias); });
+    } else if (bias2) {
+      rewriter.modifyOpInPlace(conv1,
+                               [&]() { conv1.getBiasMutable().assign(bias2); });
+    }
   }
 };
 
@@ -1352,58 +1298,67 @@ public:
   mlir::LogicalResult
   matchAndRewrite(AddOp addOp, mlir::PatternRewriter &rewriter) const final {
     // Matmul -> Add pattern.
-    if (MatmulOp matmulOp = getFusableMatmulOp(addOp); matmulOp) {
-      TypedValue<RankedTensorType> bias = addOp.getLhs() == matmulOp.getResult()
-                                              ? addOp.getRhs()
-                                              : addOp.getLhs();
-      Value matmulOpA = matmulOp.getA();
-      Value matmulOpB = matmulOp.getB();
-      LinearOp linearOp = ttir::utils::createDPSOp<ttir::LinearOp>(
-          rewriter, addOp.getLoc(), addOp.getResult().getType(), matmulOpA,
-          matmulOpB, bias, matmulOp.getTransposeA(), matmulOp.getTransposeB());
-
-      rewriter.replaceOp(addOp, linearOp);
-
-      return mlir::success();
-    }
-    // Matmul -> Reshape -> Add pattern.
-    if (MatmulOp matmulOp = getFusableReshapedMatmulOp(addOp); matmulOp) {
+    MatmulOp matmulOp = nullptr;
+    TypedValue<RankedTensorType> bias = nullptr;
+    if (matmulOp = getFusableMatmulOp(addOp); matmulOp) {
+      bias = addOp.getLhs() == matmulOp.getResult() ? addOp.getRhs()
+                                                    : addOp.getLhs();
+    } else if (matmulOp = getFusableReshapedMatmulOp(addOp); matmulOp) {
       ReshapeOp reshapeOp =
           mlir::dyn_cast<ReshapeOp>(*matmulOp.getResult().getUsers().begin());
-      TypedValue<RankedTensorType> bias =
-          (addOp.getLhs() == reshapeOp.getResult()) ? addOp.getRhs()
-                                                    : addOp.getLhs();
-      auto biasType = bias.getType();
-      llvm::ArrayRef<int64_t> addOpShape =
-          addOp.getResult().getType().getShape();
-      SmallVector<int32_t> addShapeI32(addOpShape.begin(), addOpShape.end());
-
-      llvm::SmallVector<int64_t> newLinearOutputShape;
-      OpTrait::util::getBroadcastedShape(matmulOp.getType().getShape(),
-                                         biasType.getShape(),
-                                         newLinearOutputShape);
-
-      auto matmulOutputType = matmulOp.getResult().getType();
-      auto newOutputType = RankedTensorType::get(
-          newLinearOutputShape, matmulOutputType.getElementType());
-      Value matmulOpA = matmulOp.getA();
-      Value matmulOpB = matmulOp.getB();
-
-      LinearOp linearOp = ttir::utils::createDPSOp<ttir::LinearOp>(
-          rewriter, addOp.getLoc(), newOutputType, matmulOpA, matmulOpB, bias,
-          matmulOp.getTransposeA(), matmulOp.getTransposeB());
-
-      RankedTensorType addOpType = addOp.getType();
-
-      Value finalReshape = ttir::utils::createDPSOp<ttir::ReshapeOp>(
-          rewriter, addOp.getLoc(), addOpShape, addOpType.getElementType(),
-          addOpType.getEncoding(), linearOp.getResult(),
-          rewriter.getI32ArrayAttr(addShapeI32));
-      rewriter.replaceOp(addOp, finalReshape);
-
-      return mlir::success();
+      bias = (addOp.getLhs() == reshapeOp.getResult()) ? addOp.getRhs()
+                                                       : addOp.getLhs();
+    } else {
+      return mlir::failure();
     }
-    return mlir::failure();
+
+    ReshapeOp biasReshapeOp = bias.getDefiningOp<ReshapeOp>();
+    llvm::SmallVector<int64_t> broadcastShape;
+    // Remove bias reshape op if the input can be broadcasted to matmul or add
+    // output shape.
+    if (biasReshapeOp &&
+        mlir::OpTrait::util::getBroadcastedShape(
+            matmulOp.getType().getShape(),
+            biasReshapeOp.getInput().getType().getShape(), broadcastShape) &&
+        (llvm::equal(broadcastShape, addOp.getType().getShape()) ||
+         llvm::equal(broadcastShape, matmulOp.getType().getShape()))) {
+      bias = biasReshapeOp.getInput();
+    }
+
+    Value matmulOpA = matmulOp.getA();
+    Value matmulOpB = matmulOp.getB();
+    RankedTensorType outputType = matmulOp.getResult().getType();
+    RankedTensorType biasType = bias.getType();
+    // tt-metal uses a composite LinearOp where the bias is added after the
+    // matmul, and ttnn.add supports broadcasting of both operands. Otherwise,
+    // tt-metal lowers to a fused LinearOp, which uses the matmul result shape
+    // as the output shape. The composite LinearOp requires that the bias
+    // second-to-last dim (of padded shape) does not match the tile height.
+    // Update the output type to match the broadcasted shape in this case.
+    llvm::SmallVector<int64_t> paddedBiasShape =
+        ttnn::utils::getTilePaddedShape(biasType.getShape());
+    if (paddedBiasShape.size() > 1 &&
+        paddedBiasShape[paddedBiasShape.size() - 2] != ttnn::TILE_HEIGHT) {
+      llvm::SmallVector<int64_t> broadcastOutputShape;
+      mlir::OpTrait::util::getBroadcastedShape(matmulOp.getType().getShape(),
+                                               bias.getType().getShape(),
+                                               broadcastOutputShape);
+      outputType = RankedTensorType::get(broadcastOutputShape,
+                                         outputType.getElementType(),
+                                         outputType.getEncoding());
+    }
+    LinearOp linearOp = rewriter.create<ttir::LinearOp>(
+        addOp.getLoc(), outputType, matmulOpA, matmulOpB, bias,
+        matmulOp.getTransposeA(), matmulOp.getTransposeB());
+
+    llvm::SmallVector<int32_t> addShapeI32(addOp.getType().getShape().begin(),
+                                           addOp.getType().getShape().end());
+    Value finalReshape = rewriter.create<ttir::ReshapeOp>(
+        addOp.getLoc(), addOp.getType(), linearOp.getResult(),
+        rewriter.getI32ArrayAttr(addShapeI32));
+    rewriter.replaceOp(addOp, finalReshape);
+
+    return mlir::success();
   }
 
 private:
@@ -1500,324 +1455,178 @@ private:
   }
 };
 
-// The following OpRewritePattern fuses:
-//     div(sum_pool(act), broadcast(reshape(sum_pool(const))))
-// to:
-//     avg_pool(act)
-// when the denominator is such that the division is equivalent to an average
-// pooling.
-class AveragePoolingWithPoolingDenominatorFusionPattern
-    : public mlir::OpRewritePattern<DivOp> {
-public:
-  using mlir::OpRewritePattern<DivOp>::OpRewritePattern;
-
-  mlir::LogicalResult
-  matchAndRewrite(DivOp op, mlir::PatternRewriter &rewriter) const final {
-    // Numerator must be poolingOp.
-    PoolingOp numerator = op.getLhs().getDefiningOp<PoolingOp>();
-    if (!numerator) {
-      return mlir::failure();
-    }
-
-    // Numerator must have the Sum pooling method.
-    if (numerator.getPoolingMethod() != PoolingMethod::Sum) {
-      return mlir::failure();
-    }
-
-    // Denominator must trace through first operands to pooling op.
-    Value currentDenominator = op.getRhs();
-    PoolingOp denominator;
-    while (!currentDenominator.getDefiningOp<PoolingOp>()) {
-      if (!currentDenominator.getDefiningOp()) {
-        return mlir::failure();
-      }
-      // We expect that the pooling denominator is only reshaped (for rank
-      // change) and broadcasted if any ops lies between at all. If any other
-      // ops lie between the denominator pooling op and the div op, then we
-      // cannot fuse.
-      if (!isa<ReshapeOp, BroadcastOp>(currentDenominator.getDefiningOp())) {
-        return mlir::failure();
-      }
-      currentDenominator = currentDenominator.getDefiningOp()->getOperand(0);
-    }
-    denominator = currentDenominator.getDefiningOp<PoolingOp>();
-
-    // The denominator must have the Sum pooling method.
-    if (denominator.getPoolingMethod() != PoolingMethod::Sum) {
-      return mlir::failure();
-    }
-
-    // Denominator pooling op must have the same number of inputs as numerator.
-    if (numerator.getInputs().size() != denominator.getInputs().size()) {
-      return mlir::failure();
-    }
-
-    // Denominator pooling op must have all inputs be either a FullOp or a
-    // ConstantOp.
-    if (!llvm::all_of(denominator.getInputs(), [](Value v) {
-          return llvm::isa_and_present<FullOp, ConstantOp>(v.getDefiningOp());
-        })) {
-      return mlir::failure();
-    }
-
-    // Besides the padding attribute, all attributes of the denominator must
-    // match the rightmost sublist of the numerator's attributes.
-    if (!matchRightMostSubList(numerator.getWindowDimensions(),
-                               denominator.getWindowDimensions())) {
-      return mlir::failure();
-    }
-
-    if (!matchRightMostSubList(numerator.getWindowStrides(),
-                               denominator.getWindowStrides())) {
-      return mlir::failure();
-    }
-
-    if (!matchRightMostSubList(numerator.getBaseDilations(),
-                               denominator.getBaseDilations())) {
-      return mlir::failure();
-    }
-
-    if (!matchRightMostSubList(numerator.getWindowDilations(),
-                               denominator.getWindowDilations())) {
-      return mlir::failure();
-    }
-
-    // The padding attribute of the denominator must
-    // be all zeros.
-    if (denominator.getPadding().empty()) {
-      return mlir::failure();
-    }
-    for (int64_t paddingValue : denominator.getPadding()) {
-      if (paddingValue != 0) {
-        return mlir::failure();
-      }
-    }
-
-    // For each denominator input, if it is a FullOp, its fill value must be 1
-    // If it is a constant op, its value must be a tensor filled with ones, and
-    // padded with zeroes according to the padding attribute of the numerator.
-    for (Value input : denominator.getInputs()) {
-      if (FullOp inputOp = input.getDefiningOp<FullOp>()) {
-        // If the denominator is a pool of a full op, then
-        // the numerator must have a padding attribute of all zeros.
-        if (numerator.getPadding().empty()) {
-          return mlir::failure();
-        }
-        if (!llvm::all_of(numerator.getPadding(),
-                          [](int64_t p) { return p == 0; })) {
-          return mlir::failure();
-        }
-
-        if (isa<IntegerAttr>(inputOp.getFillValue())) {
-          int64_t value = dyn_cast<IntegerAttr>(inputOp.getFillValue())
-                              .getValue()
-                              .getSExtValue();
-          if (value != 1) {
-            return mlir::failure();
-          }
-        } else if (isa<FloatAttr>(inputOp.getFillValue())) {
-          float value = dyn_cast<FloatAttr>(inputOp.getFillValue())
-                            .getValue()
-                            .convertToFloat();
-          if (value != 1.0) {
-            return mlir::failure();
-          }
-        } else {
-          return mlir::failure();
-        }
-      } else if (ConstantOp inputOp = input.getDefiningOp<ConstantOp>()) {
-        Type constantElementType = inputOp.getValue().getElementType();
-        if (isa<IntegerType>(constantElementType)) {
-          auto values = inputOp.getValue().getValues<APInt>();
-          if (!constantTensorAllOnesWithPadding(
-                  values, inputOp.getType().getShape(), numerator.getPadding(),
-                  APInt::getZero(values[0].getBitWidth()),
-                  APInt::getOneBitSet(values[0].getBitWidth(), 0))) {
-            return mlir::failure();
-          }
-        } else if (isa<FloatType>(constantElementType)) {
-          auto values = inputOp.getValue().getValues<APFloat>();
-          if (!constantTensorAllOnesWithPadding(
-                  values, inputOp.getType().getShape(), numerator.getPadding(),
-                  APFloat::getZero(values[0].getSemantics()),
-                  APFloat::getOne(values[0].getSemantics()))) {
-            return mlir::failure();
-          }
-        } else {
-          return mlir::failure();
-        }
-      } else {
-        llvm_unreachable("We should have confirmed that all inputs are either "
-                         "a FullOp or a ConstantOp by this point.");
-      }
-    }
-
-    rewriter.replaceOpWithNewOp<PoolingOp>(
-        op, numerator.getResultTypes(), numerator.getInputs(),
-        numerator.getOutputs(), PoolingMethod::Average,
-        numerator.getWindowDimensions(), numerator.getWindowStrides(),
-        numerator.getBaseDilations(), numerator.getWindowDilations(),
-        numerator.getPadding());
-
-    return mlir::success();
-  }
-
-private:
-  bool matchRightMostSubList(ArrayRef<int64_t> numeratorAttrs,
-                             ArrayRef<int64_t> denominatorAttrs) const {
-    if (denominatorAttrs.size() > numeratorAttrs.size()) {
-      return false;
-    }
-    ArrayRef<int64_t> subList =
-        numeratorAttrs.take_back(denominatorAttrs.size());
-    return llvm::equal(subList, denominatorAttrs);
-  }
-
-  inline bool indexInPaddedRegion(ArrayRef<int64_t> index,
-                                  ArrayRef<int64_t> shape,
-                                  ArrayRef<int64_t> padding) const {
-    for (size_t i = 0; i < index.size(); ++i) {
-      int64_t lowPadding = padding[2 * i];
-      int64_t highPadding = padding[2 * i + 1];
-
-      if (index[i] < lowPadding || index[i] >= shape[i] - highPadding) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  inline SmallVector<int64_t>
-  getTensorIndexFromBufferIndex(int64_t bufferIndex,
-                                ArrayRef<int64_t> shape) const {
-    SmallVector<int64_t> index;
-    for (size_t i = 0; i < shape.size(); ++i) {
-      index.push_back(bufferIndex % shape[i]);
-      bufferIndex /= shape[i];
-    }
-    return index;
-  }
-
-  // This function will check if a tensor is filled with ones, and padded with
-  // zeros according to `padding`. Example 1:
-  //    padding: [1, 1, 1, 1]
-  //    data with shape: (4, 4):
-  //        [[0.0, 0.0, 0.0, 0.0],
-  //         [0.0, 1.0, 1.0, 0.0],
-  //         [0.0, 1.0, 1.0, 0.0],
-  //         [0.0, 0.0, 0.0, 0.0]]
-  // returns true
-  //
-  // Example 2:
-  //    padding: [0, 0, 0, 0]
-  //    data with shape: (4, 4):
-  //        [[1.0, 1.0, 1.0, 1.0],
-  //         [1.0, 1.0, 1.0, 1.0],
-  //         [1.0, 1.0, 1.0, 1.0],
-  //         [1.0, 1.0, 1.0, 1.0]]
-  // returns true
-  //
-  // Example 3:
-  //    padding: [1, 1, 1, 1]
-  //    data with shape: (4, 4):
-  //        [[1.0, 1.0, 1.0, 1.0],
-  //         [1.0, 1.0, 1.0, 1.0],
-  //         [1.0, 1.0, 1.0, 1.0],
-  //         [1.0, 1.0, 1.0, 1.0]]
-  // returns false
-
-  template <typename NumericType>
-  bool constantTensorAllOnesWithPadding(
-      mlir::detail::ElementsAttrRange<
-          mlir::detail::ElementsAttrIterator<NumericType>>
-          data,
-      ArrayRef<int64_t> shape, ArrayRef<int64_t> padding, NumericType zero,
-      NumericType one) const {
-
-    padding = padding.take_back(shape.size() * 2);
-    for (size_t i = 0; i < data.size(); ++i) {
-      SmallVector<int64_t> index = getTensorIndexFromBufferIndex(i, shape);
-      if (indexInPaddedRegion(index, shape, padding)) {
-        if (data[i] != zero) {
-          return false;
-        }
-      } else if (data[i] != one) {
-        return false;
-      }
-    }
-    return true;
-  }
-};
-
 // Scaled sum to mean pattern matcher that transforms:
-//   multiply(sum<dim=[2,3]>(act), 1/(h*w))
+//   multiply(sum<dim=[...]>(act), 1/(dim1*dim2*...))
 // into:
-//   mean<dim=3>(reshape(act, [N,C,1,H*W]))
-//
-// The pattern reshapes input from [N, C, H, W] to [N, C, 1, H*W], then applies
-// mean on dimension 3 with keepdim=true, as it is more efficient than reducing
-// by two dimensions.
-// If the original sum had keepdim=false, then the result is
-// reshaped to remove the spatial dimensions too.
+//   mean<dim=[...]>(act)
 //
 // Matches decomposed global average pooling from torch-xla.
-
 class ScaledSumToMeanPattern : public mlir::OpRewritePattern<MultiplyOp> {
   using mlir::OpRewritePattern<MultiplyOp>::OpRewritePattern;
 
 private:
   static constexpr float FLOAT_TOLERANCE = 1e-4f;
-  static constexpr int64_t EXPECTED_INPUT_RANK = 4;
-  static constexpr int64_t SPATIAL_HEIGHT_DIM = 2;
-  static constexpr int64_t SPATIAL_WIDTH_DIM = 3;
 
 public:
   mlir::LogicalResult
   matchAndRewrite(MultiplyOp multiplyOp,
                   mlir::PatternRewriter &rewriter) const final {
     SumOp sumOp = multiplyOp.getLhs().getDefiningOp<SumOp>();
-    if (!isValidSum(sumOp)) {
+    if (!sumOp || !sumOp.getDimArg() || !sumOp->hasOneUse()) {
       return mlir::failure();
     }
+
+    auto reduceDims = *sumOp.getDimArg();
+    auto inputShape = sumOp.getInput().getType().getShape();
 
     FullOp fullOp = multiplyOp.getRhs().getDefiningOp<FullOp>();
-    auto inputShape = sumOp.getInput().getType().getShape();
-    if (!isValidScale(fullOp, inputShape)) {
+    if (!isValidScale(fullOp, inputShape, reduceDims)) {
       return mlir::failure();
     }
 
-    auto input = sumOp.getInput();
-    auto loc = sumOp.getLoc();
+    auto meanOp = createMeanOp(rewriter, sumOp, reduceDims);
 
-    auto reshapedInput = createInputReshape(rewriter, loc, input);
-    auto meanOp = createMean(rewriter, loc, reshapedInput);
+    rewriter.replaceOp(multiplyOp, meanOp.getResult());
 
-    auto result = meanOp.getResult();
-    if (!sumOp.getKeepDim()) {
-      result = createOutputReshape(rewriter, loc, result);
-    }
-
-    rewriter.replaceOp(multiplyOp, result);
     return mlir::success();
   }
 
 private:
-  static bool isValidSum(SumOp sumOp) {
-    if (!sumOp || !sumOp.getDimArg() || !sumOp->hasOneUse()) {
+  static bool isValidScale(FullOp fullOp, ArrayRef<int64_t> inputShape,
+                           ArrayAttr reduceDims) {
+    if (!fullOp) {
       return false;
     }
 
-    auto inputShape = sumOp.getInput().getType().getShape();
+    // Calculate expected value as 1 / (dim1 * dim2 * ...)
+    int64_t product = 1;
+    for (mlir::Attribute attr : reduceDims) {
+      auto intAttr = mlir::dyn_cast<mlir::IntegerAttr>(attr);
+      if (!intAttr) {
+        return false;
+      }
+      int64_t dim = (intAttr.getInt() + inputShape.size()) % inputShape.size();
+      if (inputShape[dim] <= 0) {
+        return false;
+      }
+      product *= inputShape[dim];
+    }
+
+    float expectedValue = 1.0f / product;
+    float tolerance =
+        std::max(FLOAT_TOLERANCE, std::abs(expectedValue) * FLOAT_TOLERANCE);
+    return isFullOpWithValue(fullOp, expectedValue, tolerance);
+  }
+
+  MeanOp createMeanOp(mlir::PatternRewriter &rewriter, SumOp sumOp,
+                      ArrayAttr reduceDims) const {
+    auto inputType = sumOp.getInput().getType();
+    auto outputType =
+        createMeanOutputType(inputType, sumOp.getKeepDim(), reduceDims);
+
+    auto loc = sumOp.getLoc();
+
+    auto meanOp = rewriter.create<MeanOp>(
+        ttmlir::utils::appendLocationSuffix(loc, "_mean"), outputType,
+        sumOp.getInput(),
+        /*keep_dim=*/rewriter.getBoolAttr(sumOp.getKeepDim()),
+        /*dim_arg=*/reduceDims);
+
+    return meanOp;
+  }
+
+  RankedTensorType createMeanOutputType(RankedTensorType inputType,
+                                        bool keepDim,
+                                        ArrayAttr reduceDims) const {
+    SmallVector<int64_t> outputShape;
+    ArrayRef<int64_t> inputShape = inputType.getShape();
+
+    SmallVector<int64_t> reduceDimIndices;
+    reduceDimIndices.reserve(reduceDims.size());
+    for (mlir::Attribute attr : reduceDims) {
+      auto intAttr = mlir::dyn_cast<mlir::IntegerAttr>(attr);
+      if (intAttr) {
+        reduceDimIndices.push_back(intAttr.getInt());
+      }
+    }
+
+    if (keepDim) {
+      outputShape.assign(inputShape.begin(), inputShape.end());
+      for (int64_t dim : reduceDimIndices) {
+        dim = (dim + inputShape.size()) % inputShape.size();
+        outputShape[dim] = 1;
+      }
+    } else {
+      outputShape.reserve(inputShape.size() - reduceDimIndices.size());
+      for (size_t i = 0; i < inputShape.size(); ++i) {
+        if (!llvm::is_contained(reduceDimIndices, i)) {
+          outputShape.push_back(inputShape[i]);
+        }
+      }
+    }
+    return RankedTensorType::get(outputShape, inputType.getElementType(),
+                                 inputType.getEncoding());
+  }
+};
+
+// Spatial mean optimization pattern that transforms:
+//   mean<dim=[1,2]>(act)
+// into:
+//   mean<dim=2>(reshape(act, [N,1,H*W,C]))
+//
+// The pattern reshapes input from [N, C, H, W] to [N, 1, H*W, C], then applies
+// mean on dimension 2 with keepdim=true, as it is more efficient than reducing
+// by two dimensions.
+// If the original mean had keepdim=false, then the result is
+// reshaped to remove the spatial dimensions too.
+class SpatialMeanOptimizationPattern : public mlir::OpRewritePattern<MeanOp> {
+  using mlir::OpRewritePattern<MeanOp>::OpRewritePattern;
+
+private:
+  static constexpr int64_t EXPECTED_INPUT_RANK = 4;
+  static constexpr int64_t SPATIAL_HEIGHT_DIM = 1;
+  static constexpr int64_t SPATIAL_WIDTH_DIM = 2;
+
+public:
+  mlir::LogicalResult
+  matchAndRewrite(MeanOp meanOp, mlir::PatternRewriter &rewriter) const final {
+    if (!isValidMean(meanOp)) {
+      return mlir::failure();
+    }
+
+    auto input = meanOp.getInput();
+    auto loc = meanOp.getLoc();
+    bool keepDim = meanOp.getKeepDim();
+
+    auto reshapedInput = createInputReshape(rewriter, loc, input);
+    auto newMeanOp = createMean(rewriter, loc, reshapedInput);
+
+    auto result = newMeanOp.getResult();
+    if (!keepDim) {
+      result = createOutputReshape(rewriter, loc, result);
+    }
+
+    rewriter.replaceOp(meanOp, result);
+    return mlir::success();
+  }
+
+private:
+  static bool isValidMean(MeanOp meanOp) {
+    if (!meanOp || !meanOp.getDimArg() || !meanOp->hasOneUse()) {
+      return false;
+    }
+
+    auto inputShape = meanOp.getInput().getType().getShape();
     if (inputShape.size() != EXPECTED_INPUT_RANK) {
       return false;
     }
 
-    auto reduceDims = *sumOp.getDimArg();
+    auto reduceDims = *meanOp.getDimArg();
     if (reduceDims.size() != 2) {
       return false;
     }
 
-    llvm::SmallSet<int64_t, 2> dimSet;
+    llvm::SmallSet<int64_t, 4> dimSet;
     for (mlir::Attribute attr : reduceDims) {
       auto intAttr = mlir::dyn_cast<mlir::IntegerAttr>(attr);
       if (!intAttr) {
@@ -1827,18 +1636,6 @@ private:
     }
     return dimSet.contains(SPATIAL_HEIGHT_DIM) &&
            dimSet.contains(SPATIAL_WIDTH_DIM);
-  }
-
-  static bool isValidScale(FullOp fullOp, ArrayRef<int64_t> inputShape) {
-    if (!fullOp) {
-      return false;
-    }
-    int64_t h = inputShape[SPATIAL_HEIGHT_DIM];
-    int64_t w = inputShape[SPATIAL_WIDTH_DIM];
-    float expectedValue = 1.0f / static_cast<float>(h * w);
-    float tolerance =
-        std::max(FLOAT_TOLERANCE, std::abs(expectedValue) * FLOAT_TOLERANCE);
-    return isFullOpWithValue(fullOp, expectedValue, tolerance);
   }
 
   static ReshapeOp createInputReshape(mlir::PatternRewriter &rewriter,
@@ -1852,10 +1649,11 @@ private:
         shape[SPATIAL_HEIGHT_DIM] * shape[SPATIAL_WIDTH_DIM];
 
     SmallVector<int32_t> newShapeI32(newShape.begin(), newShape.end());
-    return ttir::utils::createDPSOp<ReshapeOp>(
-        rewriter, ttmlir::utils::appendLocationSuffix(loc, "_input_reshape"),
-        newShape, inputType.getElementType(), inputType.getEncoding(), input,
-        rewriter.getI32ArrayAttr(newShapeI32));
+    auto outputType = RankedTensorType::get(
+        newShape, inputType.getElementType(), inputType.getEncoding());
+    return rewriter.create<ReshapeOp>(
+        ttmlir::utils::appendLocationSuffix(loc, "_input_reshape"), outputType,
+        input, rewriter.getI32ArrayAttr(newShapeI32));
   }
 
   static MeanOp createMean(mlir::PatternRewriter &rewriter, Location loc,
@@ -1869,9 +1667,9 @@ private:
     auto outputType = RankedTensorType::get(
         outputShape, reshapedType.getElementType(), reshapedType.getEncoding());
 
-    return ttir::utils::createDPSOp<MeanOp>(
-        rewriter, ttmlir::utils::appendLocationSuffix(loc, "_mean"), outputType,
-        reshaped, /*keep_dim=*/rewriter.getBoolAttr(true),
+    return rewriter.create<MeanOp>(
+        ttmlir::utils::appendLocationSuffix(loc, "_mean"), outputType, reshaped,
+        /*keep_dim=*/rewriter.getBoolAttr(true),
         /*dim_arg=*/
         rewriter.getArrayAttr({rewriter.getI32IntegerAttr(SPATIAL_WIDTH_DIM)}));
   }
@@ -1890,10 +1688,11 @@ private:
     }
 
     SmallVector<int32_t> newShapeI32(newShape.begin(), newShape.end());
-    return ttir::utils::createDPSOp<ReshapeOp>(
-        rewriter, ttmlir::utils::appendLocationSuffix(loc, "_output_reshape"),
-        newShape, meanType.getElementType(), meanType.getEncoding(), meanResult,
-        rewriter.getI32ArrayAttr(newShapeI32));
+    auto outputType = RankedTensorType::get(newShape, meanType.getElementType(),
+                                            meanType.getEncoding());
+    return rewriter.create<ReshapeOp>(
+        ttmlir::utils::appendLocationSuffix(loc, "_output_reshape"), outputType,
+        meanResult, rewriter.getI32ArrayAttr(newShapeI32));
   }
 };
 
@@ -1926,8 +1725,8 @@ public:
       // input shape: [batch_size, num_heads, sequence_size, head_size]
       // output shape: [batch_size, sequence_size, num_heads * head_size
       // (hidden)].
-      Value concatHeadsOp = utils::createDPSOp<ConcatenateHeadsOp>(
-          rewriter, reshapeOp.getLoc(), reshapeResultType, inputTensor);
+      Value concatHeadsOp = rewriter.create<ConcatenateHeadsOp>(
+          reshapeOp.getLoc(), reshapeResultType, inputTensor);
       rewriter.replaceOp(reshapeOp, concatHeadsOp);
       return mlir::success();
     }
@@ -1951,8 +1750,8 @@ public:
           newReshapeShape, reshapeResultType.getElementType());
 
       // Create ConcatenateHeadsOp with the new shape.
-      Value concatHeadsOp = utils::createDPSOp<ConcatenateHeadsOp>(
-          rewriter, reshapeOp.getLoc(), newReshapeType, inputTensor);
+      Value concatHeadsOp = rewriter.create<ConcatenateHeadsOp>(
+          reshapeOp.getLoc(), newReshapeType, inputTensor);
 
       rewriter.modifyOpInPlace(reshapeOp, [&]() {
         reshapeOp.getInputMutable().assign(concatHeadsOp);
@@ -2064,7 +1863,7 @@ class SplitQueryKeyValueAndSplitHeadsUpdatePattern
   };
   enum MHAExpectedOutputDimensions {
     O_BATCH_SIZE = 0,
-    O_NUM_KV_HEADS = 1,
+    O_NUM_HEADS = 1,
     O_SEQUENCE_LENGTH = 2,
     O_HEAD_SIZE = 3,
   };
@@ -2073,6 +1872,11 @@ class SplitQueryKeyValueAndSplitHeadsUpdatePattern
     K_NUM_KV_HEADS = 1,
     K_HEAD_SIZE = 2,
     K_SEQUENCE_LENGTH = 3,
+  };
+  enum AttentionType {
+    MHA = 0,  // Multi-Head Attention
+    GQA = 1,  // Grouped Query Attention
+    NONE = 2, // Not an attention pattern
   };
 
   llvm::SmallVector<int64_t> expectedPermute = {0, 2, 1, 3};
@@ -2087,9 +1891,9 @@ public:
     llvm::SmallVector<MatMulOpType> matmulOps = {};
     llvm::SmallVector<PermuteOp> permuteOps = {};
 
-    // Currently, only supporting Multi-Head Attention.
-    // TODO(@ddilbazTT): Extend to support Grouped Query Attention.
-    if (!isMHA(reshapeOp, matmulOps, permuteOps)) {
+    AttentionType attentionType =
+        findAttentionType(reshapeOp, matmulOps, permuteOps);
+    if (attentionType == AttentionType::NONE) {
       return failure();
     }
 
@@ -2098,9 +1902,156 @@ public:
     // ensures all preprocessing for query, key, and value happens before the
     // fused op, and any uses of their results remain correctly ordered after
     // the fused op.
-    hoistPreprocessingOps(permuteOps);
-    rewriter.setInsertionPointAfter(permuteOps.front());
 
+    PermuteOp firstPermuteOp = permuteOps[0];
+    for (size_t i = 1; i < permuteOps.size(); ++i) {
+      if (permuteOps[i]->isBeforeInBlock(firstPermuteOp)) {
+        firstPermuteOp = permuteOps[i];
+      }
+    }
+    hoistPreprocessingOps(permuteOps);
+    rewriter.setInsertionPointAfter(firstPermuteOp);
+
+    if (attentionType == AttentionType::MHA) {
+      return fuseMHA(rewriter, reshapeOp, matmulOps, permuteOps);
+    }
+    if (attentionType == AttentionType::GQA) {
+      return fuseGQA(rewriter, reshapeOp, matmulOps, permuteOps);
+    }
+    return mlir::failure();
+  }
+
+private:
+  mlir::LogicalResult fuseGQA(mlir::PatternRewriter &rewriter,
+                              ReshapeOp reshapeOp,
+                              llvm::SmallVector<MatMulOpType> &matmulOps,
+                              llvm::SmallVector<PermuteOp> &permuteOps) const {
+
+    // Extract dimensions from reshape op and matmul ops.
+    Value reshapeOutput = reshapeOp.getResult();
+    MatMulOpType queryMatmulOp = matmulOps[0];
+    MatMulOpType keyMatmulOp = matmulOps[1];
+
+    // Concatenate key and value weights along dimension determined by
+    // transposeB attribute.
+    TypedValue<RankedTensorType> keyWeightMatrix = matmulOps[1].getB();
+    TypedValue<RankedTensorType> valueWeightMatrix = matmulOps[2].getB();
+
+    std::size_t dimToConcatWeights = keyMatmulOp.getTransposeB() ? 0 : 1;
+
+    // Assert that keyMatmulOp A and B have rank 2.
+    TT_assertv((keyMatmulOp.getA().getType().getRank() == 2 &&
+                keyMatmulOp.getB().getType().getRank() == 2),
+               "Expected rank 2 for MatMulOp operands A and B");
+
+    ttir::ConcatOp concatenatedWeightMatrix = concatenateAlongDim(
+        rewriter, valueWeightMatrix.getLoc(),
+        ValueRange{keyWeightMatrix, valueWeightMatrix}, dimToConcatWeights);
+
+    Value concatenatedBias = nullptr;
+    if constexpr (std::is_same_v<LinearOp, MatMulOpType>) {
+      Value keyBias = matmulOps[1].getBias();
+      Value valueBias = matmulOps[2].getBias();
+      std::size_t concatDim = matmulOps[1].getBias().getType().getRank() - 1;
+      concatenatedBias =
+          concatenateAlongDim(rewriter, valueBias.getLoc(),
+                              ValueRange{keyBias, valueBias}, concatDim);
+    }
+
+    // Get the original output shape from one of the original linear ops.
+    ArrayRef<int64_t> originalLinearOutputShape =
+        keyMatmulOp.getType().getShape();
+    llvm::SmallVector<int64_t> linearOutputShape(
+        originalLinearOutputShape.begin(), originalLinearOutputShape.end());
+
+    // Multiply the last dimension by 2 (since we're concatenating K, V).
+    linearOutputShape.back() = originalLinearOutputShape.back() * 2;
+
+    // Create linear operation with concatenated weights and bias.
+    RankedTensorType linearOutputType = RankedTensorType::get(
+        linearOutputShape, keyMatmulOp.getType().getElementType());
+
+    SmallVector<Value> inputs;
+    if (concatenatedBias) {
+      inputs = {reshapeOutput, concatenatedWeightMatrix, concatenatedBias};
+    } else {
+      inputs = {reshapeOutput, concatenatedWeightMatrix};
+    }
+
+    MatMulOpType matrixMultOp = rewriter.create<MatMulOpType>(
+        keyMatmulOp.getLoc(), TypeRange{linearOutputType}, inputs,
+        keyMatmulOp->getAttrs());
+
+    TT_assertv(matrixMultOp, "Expected valid matrix multiplication operation");
+
+    // Reshape query matmul / linear op from [batch_size * sequence_size,
+    // query_hidden_size] to [batch_size, sequence_size, query_hidden_size].
+    // Reshape kv matmul / linear op from [batch_size * sequence_size,
+    // 2 * kv_hidden_size] to [batch_size, sequence_size, 2 * kv_hidden_size].
+
+    ArrayRef<int64_t> inputShape = reshapeOp.getInput().getType().getShape();
+    int32_t batchSize = inputShape[I_BATCH_SIZE];
+    int32_t sequenceLength = inputShape[I_SEQUENCE_LENGTH];
+
+    auto queryType = permuteOps[0].getType();
+    auto keyType = permuteOps[1].getType();
+    auto valueType = permuteOps[2].getType();
+
+    auto queryShape = queryType.getShape();
+    auto keyShape = keyType.getShape();
+    auto valueShape = valueType.getShape();
+
+    int32_t headSize = keyShape[O_HEAD_SIZE];           // 128
+    int32_t numQueryHeads = queryShape[O_NUM_HEADS];    // 24
+    int numKVHeads = keyShape[O_NUM_HEADS];             // 8
+    int32_t KVHiddenSize = headSize * numKVHeads;       // 1024
+    int32_t queryHiddenSize = headSize * numQueryHeads; // 3072
+
+    SmallVector<int64_t> queryReshapeShape = {batchSize, sequenceLength,
+                                              queryHiddenSize};
+    auto queryReshapeElementType = queryMatmulOp.getType().getElementType();
+    auto queryReshapeEncoding = queryMatmulOp.getType().getEncoding();
+    SmallVector<int32_t> queryReshapeShapeI32(queryReshapeShape.begin(),
+                                              queryReshapeShape.end());
+    RankedTensorType queryReshapeTy = RankedTensorType::get(
+        queryReshapeShape, queryReshapeElementType, queryReshapeEncoding);
+    ReshapeOp queryReshapeOp = rewriter.create<ReshapeOp>(
+        matrixMultOp.getLoc(), queryReshapeTy, queryMatmulOp.getResult(),
+        rewriter.getI32ArrayAttr(queryReshapeShapeI32));
+
+    SmallVector<int64_t> kvReshapeShape = {batchSize, sequenceLength,
+                                           KVHiddenSize * 2};
+    auto kvReshapeElementType = keyMatmulOp.getType().getElementType();
+    auto kvReshapeEncoding = keyMatmulOp.getType().getEncoding();
+    SmallVector<int32_t> kvReshapeShapeI32(kvReshapeShape.begin(),
+                                           kvReshapeShape.end());
+    RankedTensorType kvReshapeTy = RankedTensorType::get(
+        kvReshapeShape, kvReshapeElementType, kvReshapeEncoding);
+    ReshapeOp kvReshapeOp = rewriter.create<ReshapeOp>(
+        matrixMultOp.getLoc(), kvReshapeTy, matrixMultOp.getResult(),
+        rewriter.getI32ArrayAttr(kvReshapeShapeI32));
+
+    // Create split qkv op.
+    // Determine if need to transpose key based on key and value.
+    bool transposeKey = isKeyTransposed(keyShape, valueShape);
+    auto splitOp = rewriter.create<SplitQueryKeyValueAndSplitHeadsOp>(
+        matrixMultOp->getLoc(), ArrayRef<Type>{queryType, keyType, valueType},
+        queryReshapeOp.getResult(), kvReshapeOp.getResult(),
+        rewriter.getUI32IntegerAttr(numQueryHeads),
+        rewriter.getUI32IntegerAttr(numKVHeads),
+        rewriter.getBoolAttr(transposeKey) /*transpose_key*/);
+
+    rewriter.replaceOp(permuteOps[0], splitOp.getQuery());
+    rewriter.replaceOp(permuteOps[1], splitOp.getKey());
+    rewriter.replaceOp(permuteOps[2], splitOp.getValue());
+
+    return mlir::success();
+  }
+
+  mlir::LogicalResult fuseMHA(mlir::PatternRewriter &rewriter,
+                              ReshapeOp reshapeOp,
+                              llvm::SmallVector<MatMulOpType> &matmulOps,
+                              llvm::SmallVector<PermuteOp> &permuteOps) const {
     // Extract dimensions from reshape op and permute ops.
     Value reshapeOutput = reshapeOp.getResult();
     ArrayRef<int64_t> inputShape = reshapeOp.getInput().getType().getShape();
@@ -2151,16 +2102,11 @@ public:
     RankedTensorType linearOutputType = RankedTensorType::get(
         linearOutputShape, queryMatmulOp.getType().getElementType());
 
-    Value matmulDpsOutput = rewriter.create<EmptyOp>(
-        queryMatmulOp.getLoc(), linearOutputType.getShape(),
-        linearOutputType.getElementType(), linearOutputType.getEncoding());
-
     SmallVector<Value> inputs;
     if (concatenatedBias) {
-      inputs = {reshapeOutput, concatenatedWeightMatrix, concatenatedBias,
-                matmulDpsOutput};
+      inputs = {reshapeOutput, concatenatedWeightMatrix, concatenatedBias};
     } else {
-      inputs = {reshapeOutput, concatenatedWeightMatrix, matmulDpsOutput};
+      inputs = {reshapeOutput, concatenatedWeightMatrix};
     }
 
     MatMulOpType matrixMultOp = rewriter.create<MatMulOpType>(
@@ -2176,10 +2122,9 @@ public:
     auto keyType = permuteOps[1].getType();
     auto valueType = permuteOps[2].getType();
 
-    auto queryShape = queryType.getShape();
     auto keyShape = keyType.getShape();
     auto valueShape = valueType.getShape();
-    int32_t numHeads = queryType.getShape()[O_NUM_KV_HEADS];
+    int32_t numHeads = queryType.getShape()[O_NUM_HEADS];
     int32_t hiddenSize = queryType.getShape()[O_HEAD_SIZE] * numHeads;
 
     SmallVector<int64_t> reshapeToSplitShape = {batchSize, sequenceLength,
@@ -2190,30 +2135,19 @@ public:
     SmallVector<int32_t> reshapeToSplitShapeI32(reshapeToSplitShape.begin(),
                                                 reshapeToSplitShape.end());
 
-    ReshapeOp reshapeToSplit = ttir::utils::createDPSOp<ttir::ReshapeOp>(
-        rewriter, matrixMultOp.getLoc(), reshapeToSplitShape,
-        reshapeElementType, reshapeEncoding, matrixMultOp,
+    RankedTensorType reshapeTy = RankedTensorType::get(
+        reshapeToSplitShape, reshapeElementType, reshapeEncoding);
+    ReshapeOp reshapeToSplit = rewriter.create<ttir::ReshapeOp>(
+        matrixMultOp.getLoc(), reshapeTy, matrixMultOp,
         rewriter.getI32ArrayAttr(reshapeToSplitShapeI32));
-
-    // Create split qkv op.
-    Value queryOutput = rewriter.create<EmptyOp>(
-        matrixMultOp.getLoc(), queryShape, queryType.getElementType(),
-        queryType.getEncoding());
-    Value keyOutput = rewriter.create<EmptyOp>(matrixMultOp.getLoc(), keyShape,
-                                               keyType.getElementType(),
-                                               keyType.getEncoding());
-    Value valueOutput = rewriter.create<EmptyOp>(
-        matrixMultOp.getLoc(), valueShape, valueType.getElementType(),
-        valueType.getEncoding());
 
     // Determine if need to transpose key based on key and value.
     bool transposeKey = isKeyTransposed(keyShape, valueShape);
 
     auto splitOp = rewriter.create<SplitQueryKeyValueAndSplitHeadsOp>(
         matrixMultOp.getLoc(), ArrayRef<Type>{queryType, keyType, valueType},
-        reshapeToSplit, Value(), queryOutput, keyOutput, valueOutput,
-        rewriter.getUI32IntegerAttr(numHeads), IntegerAttr(),
-        rewriter.getBoolAttr(transposeKey) /*transpose_key*/);
+        reshapeToSplit, Value(), rewriter.getUI32IntegerAttr(numHeads),
+        IntegerAttr(), rewriter.getBoolAttr(transposeKey) /*transpose_key*/);
 
     rewriter.replaceOp(permuteOps[0], splitOp.getQuery());
     rewriter.replaceOp(permuteOps[1], splitOp.getKey());
@@ -2221,18 +2155,92 @@ public:
     return mlir::success();
   }
 
-private:
-  bool isMHA(ReshapeOp reshapeOp, llvm::SmallVector<MatMulOpType> &matmulOps,
-             llvm::SmallVector<PermuteOp> &permuteOps) const {
+  AttentionType
+  findAttentionType(ReshapeOp reshapeOp,
+                    llvm::SmallVector<MatMulOpType> &matmulOps,
+                    llvm::SmallVector<PermuteOp> &permuteOps) const {
     populateMatmulOps(reshapeOp, matmulOps);
     if (!matmulOps.empty() && validateMatmulOrLinearOps(reshapeOp, matmulOps)) {
       populatePermuteOps(matmulOps, permuteOps);
-      if (validatePermuteOps(reshapeOp, permuteOps)) {
-        return true;
+      if (validatePermuteOps(reshapeOp, matmulOps, permuteOps)) {
+        if (isMHA(matmulOps, permuteOps)) {
+          return AttentionType::MHA;
+        }
+        if (isGQA(matmulOps, permuteOps)) {
+          return AttentionType::GQA;
+        }
       }
     }
 
-    return false;
+    return AttentionType::NONE;
+  }
+
+  bool isMHA(llvm::SmallVector<MatMulOpType> matmulOps,
+             llvm::SmallVector<PermuteOp> permuteOps) const {
+    // This function checks if the pattern is Multi-Head Attention (MHA):
+    // - Matmul/ Linear B shape must be equal.
+    // - Linear op bias must be equal.
+    // - Permute op number of kv_heads must be equal.
+
+    auto queryBShape = matmulOps[0].getB().getType().getShape();
+    auto keyBShape = matmulOps[1].getB().getType().getShape();
+    auto valueBShape = matmulOps[2].getB().getType().getShape();
+    if (queryBShape != keyBShape || queryBShape != valueBShape) {
+      return false;
+    }
+    if constexpr (std::is_same_v<LinearOp, MatMulOpType>) {
+      auto queryBias = matmulOps[0].getBias();
+      auto keyBias = matmulOps[1].getBias();
+      auto valueBias = matmulOps[2].getBias();
+      if (queryBias.getType() != keyBias.getType() ||
+          queryBias.getType() != valueBias.getType()) {
+        return false;
+      }
+    }
+    int32_t queryNumHeads = permuteOps[0].getType().getShape()[O_NUM_HEADS];
+    int32_t keyNumHeads = permuteOps[1].getType().getShape()[O_NUM_HEADS];
+    int32_t valueNumHeads = permuteOps[2].getType().getShape()[O_NUM_HEADS];
+    if (queryNumHeads != keyNumHeads || queryNumHeads != valueNumHeads) {
+      return false;
+    }
+    return true;
+  }
+
+  bool isGQA(llvm::SmallVector<MatMulOpType> matmulOps,
+             llvm::SmallVector<PermuteOp> permuteOps) const {
+    // This function checks if the pattern is Grouped Query Attention (GQA):
+    // - Matmul / linear b shape outer dim for query should be divisible by
+    //   key / value b shape outer dim and have the same multiplier.
+    // - Permute op number of heads should reflect the multiplier.
+    //  i.e. query_num_heads = key_num_heads * multiplier
+    //      query_num_heads = value_num_heads * multiplier
+    // TODO(@ddilbazTT): Extend to support bias checks for linear op.
+
+    // If there is transpose B, check index 0, else check index 1.
+    int32_t indexToCheck = matmulOps[0].getTransposeB() ? 0 : 1;
+
+    auto queryBShape = matmulOps[0].getB().getType().getShape();
+    auto keyBShape = matmulOps[1].getB().getType().getShape();
+    auto valueBShape = matmulOps[2].getB().getType().getShape();
+    if (queryBShape[indexToCheck] % keyBShape[indexToCheck] != 0 ||
+        queryBShape[indexToCheck] % valueBShape[indexToCheck] != 0) {
+      return false;
+    }
+
+    auto multiplier = queryBShape[indexToCheck] / keyBShape[indexToCheck];
+    if (multiplier != queryBShape[indexToCheck] / valueBShape[indexToCheck]) {
+      return false;
+    }
+
+    int32_t queryNumHeads = permuteOps[0].getType().getShape()[O_NUM_HEADS];
+    int32_t keyNumHeads = permuteOps[1].getType().getShape()[O_NUM_HEADS];
+    int32_t valueNumHeads = permuteOps[2].getType().getShape()[O_NUM_HEADS];
+
+    if (queryNumHeads != keyNumHeads * multiplier ||
+        queryNumHeads != valueNumHeads * multiplier) {
+      return false;
+    }
+    return true;
   }
 
   // Helper function to concatenate tensors along given dimension.
@@ -2261,29 +2269,34 @@ private:
         RankedTensorType::get(concatenatedShape, firstType.getElementType());
 
     // Create concat op along given dimension.
-    return ttir::utils::createDPSOp<ttir::ConcatOp>(
-        rewriter, loc, concatenatedType, tensors,
+    return rewriter.create<ttir::ConcatOp>(
+        loc, concatenatedType, tensors,
         rewriter.getSI32IntegerAttr(dim) /* axis */);
   }
 
   void hoistPreprocessingOps(llvm::SmallVector<PermuteOp> permuteOps) const {
-    PermuteOp queryPermuteOp = permuteOps[0];
-
-    // Collect all values that need to be hoisted (from Key and Value operands).
-    llvm::SetVector<mlir::Value> allValues;
-
-    // Collect use-def chains for Key PermuteOp operands.
-    for (Value operand : permuteOps[1]->getOperands()) {
-      llvm::SetVector<mlir::Value> udChain =
-          ttmlir::utils::getUseDefChain(operand);
-      allValues.insert(udChain.begin(), udChain.end());
+    // Find the topologically first PermuteOp
+    PermuteOp firstPermuteOp = permuteOps[0];
+    for (size_t i = 1; i < permuteOps.size(); ++i) {
+      if (permuteOps[i]->isBeforeInBlock(firstPermuteOp)) {
+        firstPermuteOp = permuteOps[i];
+      }
     }
 
-    // Collect use-def chains for Value PermuteOp operands.
-    for (Value operand : permuteOps[2]->getOperands()) {
-      llvm::SetVector<mlir::Value> udChain =
-          ttmlir::utils::getUseDefChain(operand);
-      allValues.insert(udChain.begin(), udChain.end());
+    // Collect all values that need to be hoisted (from all non-first operands).
+    llvm::SetVector<mlir::Value> allValues;
+
+    // Collect use-def chains for all PermuteOps except the first one
+    for (size_t i = 0; i < permuteOps.size(); ++i) {
+      if (permuteOps[i] == firstPermuteOp) {
+        continue; // Skip the topologically first one
+      }
+
+      for (Value operand : permuteOps[i]->getOperands()) {
+        llvm::SetVector<mlir::Value> udChain =
+            ttmlir::utils::getUseDefChain(operand);
+        allValues.insert(udChain.begin(), udChain.end());
+      }
     }
 
     // Filter to get operations.
@@ -2293,13 +2306,12 @@ private:
     // Topologically sort to maintain dependencies.
     llvm::SetVector<mlir::Operation *> sortedOps = topologicalSort(opsToMove);
 
-    // Move only operations that appear after queryPermuteOp.
-
+    // Move only operations that appear after firstPermuteOp.
     for (mlir::Operation *op : sortedOps) {
-      TT_assertv(op->getBlock() == queryPermuteOp->getBlock(),
+      TT_assertv(op->getBlock() == firstPermuteOp->getBlock(),
                  "Expected all ops to be in the same block.");
-      if (!op->isBeforeInBlock(queryPermuteOp)) {
-        op->moveBefore(queryPermuteOp);
+      if (!op->isBeforeInBlock(firstPermuteOp)) {
+        op->moveBefore(firstPermuteOp);
       }
     }
   }
@@ -2359,7 +2371,133 @@ private:
             keyShape[K_SEQUENCE_LENGTH] == queryShape[O_SEQUENCE_LENGTH]);
   }
 
+  std::optional<std::array<size_t, 3>>
+  returnQKVIndices(llvm::SmallVector<MatMulOpType> &matrixOps,
+                   llvm::SmallVector<PermuteOp> &permuteOps) const {
+    // Return indices of Q, K, V in permuteOps.
+    // If not found, return std::nullopt.
+    if (permuteOps.size() != 3) {
+      return std::nullopt;
+    }
+
+    size_t queryIndex = 0;
+    size_t keyIndex = 1;
+    size_t valueIndex = 2;
+
+    bool foundQuery = false;
+    bool foundKey = false;
+
+    // Query has the greatest number of heads in GQA, same for MHA.
+    int32_t maxHeads = -1;
+    for (size_t i = 0; i < 3; ++i) {
+      // Each of Q, K, V heads must be 4D.
+      if (permuteOps[i].getType().getShape().size() != 4) {
+        return std::nullopt;
+      }
+      int32_t numHeads = permuteOps[i].getType().getShape()[O_NUM_HEADS];
+      if (numHeads > maxHeads) {
+        maxHeads = numHeads;
+        queryIndex = i;
+        foundQuery = true;
+      }
+    }
+
+    for (size_t i = 0; i < 3; ++i) {
+      // If permutation attribute is equal to expectedTransposedPermute, that is
+      // Key. Key can still have expectedPermute.
+      llvm::ArrayRef<int64_t> permutation = permuteOps[i].getPermutation();
+      if (llvm::equal(permutation, expectedTransposedPermute)) {
+        keyIndex = i;
+        foundKey = true;
+      }
+    }
+
+    // Query and Key indices could or could not be found. We should still be
+    // able to order.
+    if (foundQuery && foundKey && queryIndex == keyIndex) {
+      return std::nullopt;
+    }
+
+    if (foundQuery && foundKey) {
+      // Both Query and Key indices found.
+      // Assign remaining index to Value.
+      for (size_t i = 0; i < 3; ++i) {
+        if (i != keyIndex && i != queryIndex) {
+          valueIndex = i;
+          break;
+        }
+      }
+    } else if (foundQuery && !foundKey) {
+      // Query Index found, Key index not found.
+      // Assign remaining indices to Key and Value, respectively.
+      bool assignedKey = false;
+      for (size_t i = 0; i < 3; ++i) {
+        if (i != queryIndex) {
+          if (!assignedKey) {
+            keyIndex = i;
+            assignedKey = true;
+          } else {
+            valueIndex = i;
+          }
+        }
+      }
+    } else if (foundKey && !foundQuery) {
+      // Key Index found, Query index not found.
+      // Assign remaining indices to Query and Value, respectively.
+      bool assignedQuery = false;
+      for (size_t i = 0; i < 3; ++i) {
+        if (i != keyIndex) {
+          if (!assignedQuery) {
+            queryIndex = i;
+            assignedQuery = true;
+          } else {
+            valueIndex = i;
+          }
+        }
+      }
+    }
+    // else: neither found, use defaults 0, 1, 2
+
+    // Check that key and value B shape are equal.
+    auto keyBShape = matrixOps[keyIndex].getB().getType().getShape();
+    auto valueBShape = matrixOps[valueIndex].getB().getType().getShape();
+    if (keyBShape != valueBShape) {
+      return std::nullopt;
+    }
+
+    // If matrix op is linear, check that key and value bias are equal shape.
+    if constexpr (std::is_same_v<LinearOp, MatMulOpType>) {
+      auto keyBias = matrixOps[keyIndex].getBias();
+      auto valueBias = matrixOps[valueIndex].getBias();
+      auto keyBiasShape = keyBias.getType().getShape();
+      auto valueBiasShape = valueBias.getType().getShape();
+      if (keyBiasShape != valueBiasShape) {
+        return std::nullopt;
+      }
+    }
+
+    return std::array<size_t, 3>{queryIndex, keyIndex, valueIndex};
+  }
+
+  void reorderToQKV(llvm::SmallVector<MatMulOpType> &matmulOps,
+                    llvm::SmallVector<PermuteOp> &permuteOps,
+                    const std::array<size_t, 3> &indices) const {
+
+    auto [qIdx, kIdx, vIdx] = indices;
+
+    // Create reordered copies
+    llvm::SmallVector<MatMulOpType> orderedMatmuls = {
+        matmulOps[qIdx], matmulOps[kIdx], matmulOps[vIdx]};
+    llvm::SmallVector<PermuteOp> orderedPermutes = {
+        permuteOps[qIdx], permuteOps[kIdx], permuteOps[vIdx]};
+
+    // Replace original vectors
+    matmulOps = std::move(orderedMatmuls);
+    permuteOps = std::move(orderedPermutes);
+  }
+
   bool validatePermuteOps(ReshapeOp reshapeOp,
+                          llvm::SmallVector<MatMulOpType> &matrixOps,
                           llvm::SmallVector<PermuteOp> &permuteOps) const {
 
     // Output of permute ops are the query, key, value heads respectively.
@@ -2372,23 +2510,18 @@ private:
     // Expected permutation for key is either [0, 2, 1, 3] or [0, 2, 3, 1]
     // (transposed).
 
-    // Size must be 3 for Q, K, V.
-    if (permuteOps.size() != 3) {
+    auto indices = returnQKVIndices(matrixOps, permuteOps);
+    if (!indices) {
       return false;
     }
+    auto [qIdx, kIdx, vIdx] = *indices;
 
-    TypedValue<RankedTensorType> queryTensor = permuteOps[0].getResult();
-    TypedValue<RankedTensorType> keyTensor = permuteOps[1].getResult();
-    TypedValue<RankedTensorType> valueTensor = permuteOps[2].getResult();
+    TypedValue<RankedTensorType> queryTensor = permuteOps[qIdx].getResult();
+    TypedValue<RankedTensorType> keyTensor = permuteOps[kIdx].getResult();
+    TypedValue<RankedTensorType> valueTensor = permuteOps[vIdx].getResult();
     ArrayRef<int64_t> queryShape = queryTensor.getType().getShape();
     ArrayRef<int64_t> keyShape = keyTensor.getType().getShape();
     ArrayRef<int64_t> valueShape = valueTensor.getType().getShape();
-
-    // Each of Q, K, V heads must be 4D.
-    if (queryShape.size() != 4 || keyShape.size() != 4 ||
-        valueShape.size() != 4) {
-      return false;
-    }
 
     if (queryShape[O_BATCH_SIZE] != keyShape[O_BATCH_SIZE] ||
         queryShape[O_BATCH_SIZE] != valueShape[O_BATCH_SIZE]) {
@@ -2396,9 +2529,9 @@ private:
       return false;
     }
 
-    if (queryShape[O_NUM_KV_HEADS] != keyShape[O_NUM_KV_HEADS] ||
-        queryShape[O_NUM_KV_HEADS] != valueShape[O_NUM_KV_HEADS]) {
-      // Number of kv heads must match.
+    // Key and Value must have the same number of kv heads.
+    // Query can have a different number of heads in GQA.
+    if (keyShape[O_NUM_HEADS] != valueShape[O_NUM_HEADS]) {
       return false;
     }
 
@@ -2444,7 +2577,8 @@ private:
         return false;
       }
     }
-
+    // Order matrixOps and permuteOps to Q, K, V.
+    reorderToQKV(matrixOps, permuteOps, *indices);
     return true;
   }
 
@@ -2477,7 +2611,6 @@ private:
       return false;
     }
 
-    ArrayRef<int64_t> firstBShape = matrixOps[0].getB().getType().getShape();
     for (MatMulOpType matrixOp : matrixOps) {
       // Each op must have the same input as the reshape op output.
       if (matrixOp.getA() != reshapeOp.getResult()) {
@@ -2488,10 +2621,17 @@ private:
       if (bShape.size() != 2) {
         return false;
       }
-      // Check that B shape is the same for all ops.
-      if (bShape != firstBShape) {
-        return false;
-      }
+    }
+
+    // Check that B shape is the same for at least two of the ops.
+    auto firstBShape = matrixOps[0].getB().getType().getShape();
+    auto secondBShape = matrixOps[1].getB().getType().getShape();
+    auto thirdBShape = matrixOps[2].getB().getType().getShape();
+    bool atLeastTwoBMatch = (firstBShape == secondBShape) ||
+                            (firstBShape == thirdBShape) ||
+                            (secondBShape == thirdBShape);
+    if (!atLeastTwoBMatch) {
+      return false;
     }
 
     // Check transpose A is false for all ops.
@@ -2506,19 +2646,24 @@ private:
       return false;
     }
 
-    // If matrix op is Linear Op, check that bias is present and has the same
-    // shape.
+    // If matrix op is Linear Op, check that bias is present.
+    // At least two matrix ops must have the same bias shape.
     if constexpr (std::is_same_v<LinearOp, MatMulOpType>) {
-      TypedValue<RankedTensorType> queryBias = matrixOps[0].getBias();
-      TypedValue<RankedTensorType> keyBias = matrixOps[1].getBias();
-      TypedValue<RankedTensorType> valueBias = matrixOps[2].getBias();
-      if (!queryBias || !keyBias || !valueBias) {
+      TypedValue<RankedTensorType> firstBias = matrixOps[0].getBias();
+      TypedValue<RankedTensorType> secondBias = matrixOps[1].getBias();
+      TypedValue<RankedTensorType> thirdBias = matrixOps[2].getBias();
+      if (!firstBias || !secondBias || !thirdBias) {
         return false;
       }
-      auto queryBiasShape = queryBias.getType().getShape();
-      auto keyBiasShape = keyBias.getType().getShape();
-      auto valueBiasShape = valueBias.getType().getShape();
-      if (queryBiasShape != keyBiasShape || queryBiasShape != valueBiasShape) {
+      auto firstBiasShape = firstBias.getType().getShape();
+      auto secondBiasShape = secondBias.getType().getShape();
+      auto thirdBiasShape = thirdBias.getType().getShape();
+      // Check if at least two bias shapes match.
+      bool atLeastTwoBiasMatch = (firstBiasShape == secondBiasShape) ||
+                                 (firstBiasShape == thirdBiasShape) ||
+                                 (secondBiasShape == thirdBiasShape);
+
+      if (!atLeastTwoBiasMatch) {
         return false;
       }
     }
@@ -2597,8 +2742,7 @@ public:
       //       be OK as the tanh approximation is incredibly accurate.
       // https://github.com/tenstorrent/tt-mlir/issues/4486
       (void)gaussianCDFType;
-      ttir::utils::replaceOpWithNewDPSOp<ttir::GeluOp>(
-          rewriter, op, op.getResult().getType(), geluInput);
+      rewriter.replaceOpWithNewOp<ttir::GeluOp>(op, op.getType(), geluInput);
 
       return success();
     }
@@ -2872,7 +3016,7 @@ private:
     // So far the decomposition we have received from our frontends are in the
     // form: x * 0.70703125 So we will only check for this pattern for now.
     ttir::MultiplyOp multiplyArg =
-        erf.getOperand(0).getDefiningOp<ttir::MultiplyOp>();
+        erf.getInput().getDefiningOp<ttir::MultiplyOp>();
     if (!multiplyArg) {
       return nullptr;
     }
@@ -2924,259 +3068,366 @@ private:
 } // namespace
 
 namespace {
-// This is rope fusing pattern. Given this formula:
-// (x * cos) + (rotate_half(x) * sin)
-// into rotary_embedding op.
-//
-// rotate_half is defined as half rotation of the last dimension:
-// rotate_half([x1, x2, x3, x4]) = [-x3, -x4, x1, x2]
-//
-// This pattern is broken down into two sub-patterns:
-// 1. unrotatedProjection: matches x * cos
-// 2. rotatedProjection: matches rotate_half(x) * sin
-//
-// unrotatedProjection comes as following sequence of operations:
-// cos_unsqueezed = unsqueeze(cos) - where unsqueeze will be reshape which
-// prepends
-//  dimensions to cos to match x's rank.
-// unrotated_projection = multiply(x, cos_unsqueezed)
-//
-// rotatedProjections comes as following sequence of operations:
-// sin_unsqueezed = unsqueeze(sin) - where unsqueeze will be reshape which
-// prepends
-//  dimensions to sin to match x's rank.
-// rotated_second_half = slice(x, ..., start = last_dim/2, end = last_dim)
-// neg_rotated_second_half = negate(rotated_second_half)
-// rotated_first_half = slice(x, ..., start = 0, end = last_dim/2)
-// rotated_x = concatenate(neg_rotated_second_half, rotated_first_half, axis =
-// last_dim) rotated_projection = multiply(rotated_x, sin_unsqueezed)
-//
-// Finally there is an add operation which adds unrotated_projection and
-// rotated_projection. x_embedding = add(unrotated_projection,
-// rotated_projection)
-//
-// This whole pattern is replaced with ttir.rotary_embedding op.
-// This op accepts x, cos, sin and trans_mat. First three are self explanatory.
-// Trans matrix is used to perform the half rotation. If we take that we have
-// x of shape [batch_size, num_heads, seq_len, head_dim] then trans mat
-// will be of shape[head_dim, head_dim] and will look like this (lets take
-// head_dim = 4):
-// [[0, 0, 1, 0],
-//  [0, 0, 0, 1],
-//  [-1,0, 0, 0],
-//  [0,-1, 0, 0]]
-//
-// So when we multiply x with this matrix we get the desired half rotation.
-class RoPEFusing : public mlir::OpRewritePattern<AddOp> {
-  using RoPEFusing::OpRewritePattern<AddOp>::OpRewritePattern;
+
+// Fuses: (x * rsqrt(mean(x^2) + epsilon)) * gamma -> RMSNormOp
+class RMSNormFusionPattern : public mlir::OpRewritePattern<MultiplyOp> {
+  using mlir::OpRewritePattern<MultiplyOp>::OpRewritePattern;
 
 public:
   mlir::LogicalResult
-  matchAndRewrite(AddOp srcOp, mlir::PatternRewriter &rewriter) const override {
-    // Match the final add: add(unrotated_projection, rotated_projection)
-    Value lhs = srcOp.getLhs();
-    Value rhs = srcOp.getRhs();
+  matchAndRewrite(MultiplyOp outerMul,
+                  mlir::PatternRewriter &rewriter) const final {
+    // TTNN RMS norm only supports normalization over the last dimension.
+    // The normalized_shape parameter of RMSNormOp is the size of the last dim.
+    auto outputType = mlir::cast<RankedTensorType>(outerMul.getType());
+    if (outputType.getRank() == 0) {
+      return mlir::failure();
+    }
+    int64_t normalizedDimSize = outputType.getShape().back();
 
-    // Try to identify which operand is unrotated and which is rotated
-    auto lhsMul = lhs.getDefiningOp<MultiplyOp>();
-    auto rhsMul = rhs.getDefiningOp<MultiplyOp>();
+    // Traces through ops that preserve or set the last dim to
+    // normalizedDimSize.
+    auto lookThroughSafeOps = [normalizedDimSize](mlir::Value value) {
+      return utils::lookThroughLayoutOpsIf(
+          value, [normalizedDimSize](mlir::Operation *op) {
+            if (utils::preservesDim(op, -1)) {
+              return true;
+            }
+            // Allow broadcasts that expand to normalized size.
+            if (auto broadcast = mlir::dyn_cast<BroadcastOp>(op)) {
+              auto outType = mlir::cast<RankedTensorType>(broadcast.getType());
+              return outType.getShape().back() == normalizedDimSize;
+            }
+            return false;
+          });
+    };
 
-    if (!lhsMul || !rhsMul) {
-      return failure();
+    MultiplyOp innerMul =
+        utils::findOpThrough<MultiplyOp, TypecastOp>(outerMul.getLhs());
+    mlir::Value gammaRaw = outerMul.getRhs();
+    if (!innerMul) {
+      innerMul =
+          utils::findOpThrough<MultiplyOp, TypecastOp>(outerMul.getRhs());
+      gammaRaw = outerMul.getLhs();
+    }
+    if (!innerMul) {
+      return mlir::failure();
     }
 
-    // Try both orderings
-    if (auto result = tryMatch(srcOp, lhsMul, rhsMul, rewriter);
-        result.succeeded()) {
-      return result;
+    RsqrtOp rsqrtOp =
+        lookThroughSafeOps(innerMul.getLhs()).getDefiningOp<RsqrtOp>();
+    mlir::Value xRaw = innerMul.getRhs();
+    if (!rsqrtOp) {
+      rsqrtOp = lookThroughSafeOps(innerMul.getRhs()).getDefiningOp<RsqrtOp>();
+      xRaw = innerMul.getLhs();
     }
-    if (auto result = tryMatch(srcOp, rhsMul, lhsMul, rewriter);
-        result.succeeded()) {
-      return result;
-    }
-
-    return failure();
-  }
-
-private:
-  mlir::LogicalResult tryMatch(AddOp srcOp, MultiplyOp unrotatedMul,
-                               MultiplyOp rotatedMul,
-                               mlir::PatternRewriter &rewriter) const {
-    // Match unrotated projection: multiply(x, cos_unsqueezed)
-    Value xUnrotated, cos;
-    if (!matchUnrotatedProjection(unrotatedMul, xUnrotated, cos)) {
-      return failure();
+    if (!rsqrtOp) {
+      return mlir::failure();
     }
 
-    // Match rotated projection: multiply(rotated_x, sin_unsqueezed)
-    Value xRotated, sin;
-    if (!matchRotatedProjection(rotatedMul, xRotated, sin)) {
-      return failure();
+    auto addOp = lookThroughSafeOps(rsqrtOp.getInput()).getDefiningOp<AddOp>();
+    if (!addOp) {
+      return mlir::failure();
     }
 
-    // Verify that both projections use the same input x
-    if (xUnrotated != xRotated) {
-      return failure();
+    MeanOp meanOp = addOp.getLhs().getDefiningOp<MeanOp>();
+    mlir::Value epsilon = addOp.getRhs();
+    if (!meanOp) {
+      meanOp = addOp.getRhs().getDefiningOp<MeanOp>();
+      epsilon = addOp.getLhs();
+    }
+    if (!meanOp) {
+      return mlir::failure();
     }
 
-    if (!cos || !sin) {
-      return failure();
+    auto dimArg = meanOp.getDimArg();
+    if (!dimArg || dimArg->size() != 1) {
+      return mlir::failure();
+    }
+    auto meanInputType =
+        mlir::cast<RankedTensorType>(meanOp.getInput().getType());
+    int64_t dim = mlir::cast<mlir::IntegerAttr>((*dimArg)[0]).getInt();
+    int64_t actualDim = dim < 0 ? meanInputType.getRank() + dim : dim;
+    if (actualDim != meanInputType.getRank() - 1) {
+      return mlir::failure();
     }
 
-    // Get input tensor shape to determine head_dim
-    auto inputType = mlir::cast<RankedTensorType>(xUnrotated.getType());
-    if (!inputType || inputType.getRank() < 1) {
-      return failure();
+    // Match x^2 as mul(x,x) or pow(x,2).
+    mlir::Value meanInput = meanOp.getInput();
+    mlir::Value squareInput = nullptr;
+    mlir::Value x = lookThroughSafeOps(xRaw);
+
+    if (auto sq = meanInput.getDefiningOp<MultiplyOp>()) {
+      if (sq.getLhs() == sq.getRhs()) {
+        squareInput = lookThroughSafeOps(sq.getLhs());
+      }
+    } else if (auto pw = meanInput.getDefiningOp<PowOp>()) {
+      if (isFullOpWithValue(pw.getRhs(), 2.0f)) {
+        squareInput = lookThroughSafeOps(pw.getLhs());
+      }
     }
 
-    int64_t headDim = inputType.getShape()[inputType.getRank() - 1];
-    if (headDim <= 0 || headDim % 2 != 0) {
-      return failure();
+    if (!squareInput || squareInput != x) {
+      return mlir::failure();
     }
 
-    // Create rotary_embedding op
-    auto resultType = srcOp.getType();
-    auto ropeOp = utils::createDPSOp<RotaryEmbeddingOp>(
-        rewriter, srcOp.getLoc(), resultType, xUnrotated, cos, sin);
+    // Look through layout ops to find the epsilon FullOp
+    auto epsFull = lookThroughSafeOps(epsilon).getDefiningOp<FullOp>();
+    if (!epsFull) {
+      return mlir::failure();
+    }
+    auto epsAttr = mlir::dyn_cast<FloatAttr>(epsFull.getFillValue());
+    if (!epsAttr) {
+      return mlir::failure();
+    }
 
-    rewriter.replaceOp(srcOp, ropeOp.getResult());
+    mlir::Value gamma = lookThroughSafeOps(gammaRaw);
+    llvm::SmallVector<int64_t> normalizedShape{normalizedDimSize};
+
+    // Reshape gamma to match normalized_shape if needed.
+    // Gamma may have extra dimensions (e.g., [1, 1, 2048] instead of [2048]).
+    auto gammaType = mlir::cast<RankedTensorType>(gamma.getType());
+    if (gammaType.getShape() != llvm::ArrayRef(normalizedShape)) {
+      // Check if gamma can be squeezed to normalized_shape.
+      // All dimensions except the last must be 1.
+      for (int64_t i = 0; i < gammaType.getRank() - 1; ++i) {
+        if (gammaType.getShape()[i] != 1) {
+          return mlir::failure();
+        }
+      }
+      // Check if the last dimension matches.
+      if (gammaType.getShape().back() != normalizedShape[0]) {
+        return mlir::failure();
+      }
+      // Reshape gamma to normalized_shape.
+      auto reshapedGammaType = RankedTensorType::get(
+          normalizedShape, gammaType.getElementType(), gammaType.getEncoding());
+      llvm::SmallVector<int32_t> targetShape(normalizedShape.begin(),
+                                             normalizedShape.end());
+      gamma = rewriter.create<ReshapeOp>(outerMul.getLoc(), reshapedGammaType,
+                                         gamma,
+                                         rewriter.getI32ArrayAttr(targetShape));
+    }
+
+    // Create RMSNormOp with output shape and dtype matching input.
+    auto inputType = mlir::cast<RankedTensorType>(x.getType());
+    auto rmsNormOutputType =
+        RankedTensorType::get(inputType.getShape(), inputType.getElementType(),
+                              inputType.getEncoding());
+    auto rmsNorm = rewriter.create<RMSNormOp>(
+        outerMul.getLoc(), rmsNormOutputType, x, gamma,
+        /*bias=*/nullptr, rewriter.getDenseI64ArrayAttr(normalizedShape),
+        rewriter.getF32FloatAttr(epsAttr.getValue().convertToFloat()));
+
+    mlir::Value result = rmsNorm;
+
+    // Transform result to match output type (reshape and/or typecast as needed)
+    result = utils::reshapeAndCastToType(rewriter, outerMul.getLoc(), result,
+                                         outputType);
+
+    rewriter.replaceOp(outerMul, result);
     return mlir::success();
   }
+};
 
-  bool matchUnrotatedProjection(MultiplyOp mulOp, Value &x,
-                                Value &cosUnsqueezed) const {
-    Value lhs = mulOp.getLhs();
-    Value rhs = mulOp.getRhs();
-
-    // Check if one operand is the unsqueezed cos
-    if (auto cos = isUnsqueezedTensor(rhs)) {
-      x = lhs;
-      cosUnsqueezed = cos;
-      return true;
-    }
-    if (auto cos = isUnsqueezedTensor(lhs)) {
-      x = rhs;
-      cosUnsqueezed = cos;
-      return true;
-    }
-    return false;
+// If value is defined by PermuteOp with permute dimensions
+// (..., rank - 2, rank - 1), return the input of the PermuteOp, otherwise
+// return std::nullopt. This is used for fusing permute into MatmulOp and
+// LinearOp.
+static std::optional<mlir::TypedValue<mlir::RankedTensorType>>
+getPermuteOpOperand(mlir::TypedValue<mlir::RankedTensorType> value) {
+  auto producerPermuteOp = value.getDefiningOp<PermuteOp>();
+  if (!producerPermuteOp) {
+    return std::nullopt;
   }
 
-  bool matchRotatedProjection(MultiplyOp mulOp, Value &x,
-                              Value &sinUnsqueezed) const {
-    Value lhs = mulOp.getLhs();
-    Value rhs = mulOp.getRhs();
+  int64_t rank = value.getType().getRank();
+  // If the rank is less than two than it is impossible for this permute to be
+  // a transpose
+  bool rankIsLessThan2 = rank < 2;
+  // Ensure that the rightmost two dims are swapped by the permute
+  bool xyDimsTransposed =
+      producerPermuteOp.getPermutation()[rank - 2] == rank - 1 &&
+      producerPermuteOp.getPermutation()[rank - 1] == rank - 2;
+  // Ensure that the other dims are unchanged by the permute.
+  // Therefore this permute is equivalent to transpose(-1, -2)
+  bool otherDimsUnchanged =
+      std::is_sorted(producerPermuteOp.getPermutation().begin(),
+                     producerPermuteOp.getPermutation().end() - 2);
+  if (rankIsLessThan2 || !xyDimsTransposed || !otherDimsUnchanged) {
+    return std::nullopt;
+  }
 
-    // One operand should be unsqueezed sin, the other should be rotated x
-    Value rotatedX = nullptr;
-    if (auto sin = isUnsqueezedTensor(rhs)) {
-      rotatedX = lhs;
-      sinUnsqueezed = sin;
-    } else if (auto sin = isUnsqueezedTensor(lhs)) {
-      rotatedX = rhs;
-      sinUnsqueezed = sin;
+  return producerPermuteOp.getInput();
+}
+
+// Fuse permute ops into matmul/linear transpose attributes.
+// Handles both input A and input B for MatmulOp and LinearOp.
+//
+// matmul(transpose(a), b, transpose_a, transpose_b) ->
+//   matmul(a, b, !transpose_a, transpose_b)
+// matmul(a, transpose(b), transpose_a, transpose_b) ->
+//   matmul(a, b, transpose_a, !transpose_b)
+// linear(transpose(a), b, bias, transpose_a, transpose_b) ->
+//   linear(a, b, bias, !transpose_a, transpose_b)
+// linear(a, transpose(b), bias, transpose_a, transpose_b) ->
+//   linear(a, b, bias, transpose_a, !transpose_b)
+template <typename OpType>
+class PermuteMatmulFusionPattern : public mlir::OpRewritePattern<OpType> {
+  using mlir::OpRewritePattern<OpType>::OpRewritePattern;
+
+public:
+  mlir::LogicalResult
+  matchAndRewrite(OpType op, mlir::PatternRewriter &rewriter) const override {
+    auto inputACanonical = getPermuteOpOperand(op.getA());
+    auto inputBCanonical = getPermuteOpOperand(op.getB());
+
+    if (!inputACanonical && !inputBCanonical) {
+      return mlir::failure();
+    }
+
+    auto newA = inputACanonical.value_or(op.getA());
+    auto newB = inputBCanonical.value_or(op.getB());
+    bool newTransposeA =
+        inputACanonical ? !op.getTransposeA() : op.getTransposeA();
+    bool newTransposeB =
+        inputBCanonical ? !op.getTransposeB() : op.getTransposeB();
+
+    if constexpr (std::is_same_v<OpType, MatmulOp>) {
+      rewriter.replaceOpWithNewOp<MatmulOp>(op, op.getType(), newA, newB,
+                                            newTransposeA, newTransposeB);
+    } else if constexpr (std::is_same_v<OpType, LinearOp>) {
+      rewriter.replaceOpWithNewOp<LinearOp>(op, op.getType(), newA, newB,
+                                            op.getBias(), newTransposeA,
+                                            newTransposeB);
     } else {
-      return false;
+      static_assert(ttmlir::utils::always_false<OpType>(),
+                    "Unsupported OpType for PermuteMatmulFusionPattern");
     }
 
-    // Match the rotation pattern: concat(neg(second_half), first_half)
-    auto concatOp = rotatedX.getDefiningOp<ConcatOp>();
-    if (!concatOp || concatOp.getNumOperands() != 3) {
-      return false;
-    }
-
-    Value negHalf = concatOp.getOperand(0);
-    Value firstHalf = concatOp.getOperand(1);
-
-    // Check that first operand is negated second half
-    auto negOp = negHalf.getDefiningOp<NegOp>();
-    if (!negOp) {
-      return false;
-    }
-
-    Value secondHalf = negOp.getInput();
-
-    // Both halves should be slices of the same input
-    auto firstSlice = firstHalf.getDefiningOp<SliceStaticOp>();
-    auto secondSlice = secondHalf.getDefiningOp<SliceStaticOp>();
-
-    if (!firstSlice || !secondSlice) {
-      return false;
-    }
-
-    Value input1 = firstSlice.getInput();
-    Value input2 = secondSlice.getInput();
-
-    if (input1 != input2) {
-      return false;
-    }
-
-    x = input1;
-
-    // rotary_embedding requires 4D input in form
-    // [batch_size, num_heads, seq_len, head_dim]
-    ArrayRef<int64_t> inputShape =
-        mlir::cast<RankedTensorType>(x.getType()).getShape();
-    if (inputShape.size() != 4) {
-      return false;
-    }
-
-    int64_t lastDim = inputShape.back();
-    if (lastDim <= 0 || lastDim % 2 != 0) {
-      return false;
-    }
-
-    int64_t halfDim = lastDim / 2;
-
-    // Check first_half slice: [0, halfDim)
-    auto firstBegins =
-        ttmlir::utils::getIntegerVector<int64_t>(firstSlice.getBegins());
-    auto firstEnds =
-        ttmlir::utils::getIntegerVector<int64_t>(firstSlice.getEnds());
-    if (!firstBegins || !firstEnds || firstBegins->back() != 0 ||
-        firstEnds->back() != halfDim) {
-      return false;
-    }
-
-    // Check second_half slice: [halfDim, lastDim)
-    auto secondBegins =
-        ttmlir::utils::getIntegerVector<int64_t>(secondSlice.getBegins());
-    auto secondEnds =
-        ttmlir::utils::getIntegerVector<int64_t>(secondSlice.getEnds());
-    if (!secondBegins || !secondEnds || secondBegins->back() != halfDim ||
-        secondEnds->back() != lastDim) {
-      return false;
-    }
-
-    return true;
+    return mlir::success();
   }
+};
 
-  Value isUnsqueezedTensor(Value val) const {
-    // An unsqueezed tensor is typically a reshape that adds dimensions
-    auto input = val.getDefiningOp<BroadcastOp>();
+// Pattern to fuse reshape -> broadcast -> reshape into either:
+// - repeat_interleave (when final reshape multiplies the dim left of inserted
+// 1)
+// - repeat (when final reshape multiplies the dim right of inserted 1)
+//
+// This pattern is commonly used for GQA (Grouped Query Attention) to expand KV
+// heads to match Q heads.
+class ReshapeBroadcastReshapeToRepeatPattern
+    : public mlir::OpRewritePattern<ReshapeOp> {
+  using mlir::OpRewritePattern<ReshapeOp>::OpRewritePattern;
 
-    if (input) {
-      val = input.getInput();
+public:
+  mlir::LogicalResult
+  matchAndRewrite(ReshapeOp finalReshape,
+                  mlir::PatternRewriter &rewriter) const final {
+    // Match: reshape -> broadcast -> reshape.
+    auto broadcastOp = finalReshape.getInput().getDefiningOp<BroadcastOp>();
+    if (!broadcastOp || !broadcastOp->hasOneUse()) {
+      return mlir::failure();
     }
 
-    auto reshapeOp = val.getDefiningOp<ReshapeOp>();
-    if (!reshapeOp) {
-      return nullptr;
+    auto firstReshape = broadcastOp.getInput().getDefiningOp<ReshapeOp>();
+    if (!firstReshape || !firstReshape->hasOneUse()) {
+      return mlir::failure();
     }
 
-    auto inputShape =
-        mlir::cast<RankedTensorType>(reshapeOp.getInput().getType()).getShape();
-    SmallVector<int64_t> outputShape(
-        mlir::cast<RankedTensorType>(reshapeOp.getType()).getShape());
+    auto inputType =
+        mlir::cast<RankedTensorType>(firstReshape.getInput().getType());
+    auto intermediateType =
+        mlir::cast<RankedTensorType>(firstReshape.getResult().getType());
+    auto outputType =
+        mlir::cast<RankedTensorType>(finalReshape.getResult().getType());
 
-    // Check that output shape is input shape with one extra leading dimension
-    SmallVector<int64_t> expectedShape(inputShape);
-    expectedShape.insert(expectedShape.begin(), 1);
-    if (outputShape == expectedShape) {
-      return val;
+    ArrayRef<int64_t> inputShape = inputType.getShape();
+    ArrayRef<int64_t> intermediateShape = intermediateType.getShape();
+    ArrayRef<int64_t> outputShape = outputType.getShape();
+    ArrayRef<int64_t> broadcastDims = broadcastOp.getBroadcastDimensions();
+
+    if (intermediateShape.size() != inputShape.size() + 1) {
+      return mlir::failure();
+    }
+    if (broadcastDims.size() != intermediateShape.size()) {
+      return mlir::failure();
+    }
+    if (outputShape.size() != inputShape.size()) {
+      return mlir::failure();
     }
 
-    return nullptr;
+    // Use broadcast evidence to pick the inserted dim. This avoids ambiguity
+    // when the input shape already contains size-1 dims. This rewrite only
+    // models a single expanded dimension.
+    int64_t insertedDim = -1;
+    int64_t repeatCount = 1;
+    for (size_t i = 0; i < broadcastDims.size(); ++i) {
+      if (broadcastDims[i] == 1) {
+        continue;
+      }
+      if (insertedDim != -1) {
+        return mlir::failure();
+      }
+      insertedDim = static_cast<int64_t>(i);
+      repeatCount = broadcastDims[i];
+    }
+    if (repeatCount <= 1) {
+      return mlir::failure();
+    }
+
+    // Validate that `intermediateShape` is exactly `inputShape` with a single
+    // size-1 dimension inserted at `insertedDim`.
+    if (insertedDim < 0 ||
+        static_cast<size_t>(insertedDim) >= intermediateShape.size()) {
+      return mlir::failure();
+    }
+    if (intermediateShape[insertedDim] != 1) {
+      return mlir::failure();
+    }
+    for (size_t i = 0; i < inputShape.size(); ++i) {
+      size_t intermediateIdx = i < static_cast<size_t>(insertedDim) ? i : i + 1;
+      if (intermediateShape[intermediateIdx] != inputShape[i]) {
+        return mlir::failure();
+      }
+    }
+
+    // Find which input dimension was multiplied by repeatCount in the output.
+    int64_t changedDim = -1;
+    for (size_t i = 0; i < outputShape.size(); ++i) {
+      if (outputShape[i] == inputShape[i]) {
+        continue;
+      }
+      if (changedDim != -1) {
+        return mlir::failure();
+      }
+      changedDim = static_cast<int64_t>(i);
+    }
+    if (changedDim == -1) {
+      return mlir::failure();
+    }
+    if (outputShape[changedDim] != inputShape[changedDim] * repeatCount) {
+      return mlir::failure();
+    }
+
+    // Decide between repeat_interleave (left-merge) and repeat (right-merge).
+    if (changedDim == insertedDim - 1) {
+      rewriter.replaceOpWithNewOp<RepeatInterleaveOp>(
+          finalReshape, outputType, firstReshape.getInput(),
+          static_cast<uint32_t>(repeatCount), static_cast<int32_t>(changedDim));
+      return mlir::success();
+    }
+
+    if (changedDim == insertedDim) {
+      llvm::SmallVector<int64_t> repeatDims(inputShape.size(), 1);
+      repeatDims[changedDim] = repeatCount;
+      rewriter.replaceOpWithNewOp<RepeatOp>(
+          finalReshape, outputType, firstReshape.getInput(),
+          rewriter.getDenseI64ArrayAttr(repeatDims));
+      return mlir::success();
+    }
+
+    return mlir::failure();
   }
 };
 
@@ -3189,7 +3440,7 @@ public:
     {
       RewritePatternSet patterns(&getContext());
       patterns.add<ConvTagWeights<Conv2dOp>>(&getContext());
-      patterns.add<ConvTagWeights<ConvolutionOp>>(&getContext());
+      patterns.add<ConvTagWeights<Conv3dOp>>(&getContext());
       if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
         signalPassFailure();
         return;
@@ -3197,9 +3448,9 @@ public:
     }
     {
       RewritePatternSet patterns(&getContext());
-      patterns.add<RoPEFusing>(&getContext());
       patterns.add<ConvAddBias<Conv2dOp>>(&getContext());
-      patterns.add<ConvAddBias<ConvolutionOp>>(&getContext());
+      patterns.add<ConvAddBias<ConvTranspose2dOp>>(&getContext());
+      patterns.add<ConvAddBias<Conv3dOp>>(&getContext());
 
       // Add patterns for each reduction op type.
       patterns.add<ReductionWithReshapePattern<SumOp>>(&getContext());
@@ -3218,26 +3469,30 @@ public:
 
       if (conv2dWithMultiplyEnabled) {
         patterns.add<ConvWithMultiply<Conv2dOp>>(&getContext());
-        patterns.add<ConvWithMultiply<ConvolutionOp>>(&getContext());
+        patterns.add<ConvWithMultiply<ConvTranspose2dOp>>(&getContext());
         patterns.add<BatchNormDecomposition>(&getContext());
       }
-      patterns.add<CacheFillUpdatePattern>(&getContext());
+      if (permuteMatmulEnabled) {
+        patterns.add<PermuteMatmulFusionPattern<MatmulOp>>(&getContext());
+        patterns.add<PermuteMatmulFusionPattern<LinearOp>>(&getContext());
+      }
+      patterns.add<RepVGGConvSumFusionPattern>(&getContext());
       patterns.add<ConcatenateHeadsUpdatePattern>(&getContext());
       patterns.add<SplitQueryKeyValueAndSplitHeadsUpdatePattern<MatmulOp>>(
           &getContext());
       patterns.add<SplitQueryKeyValueAndSplitHeadsUpdatePattern<LinearOp>>(
           &getContext());
-
-      patterns.add<PadPoolingFusionPattern>(&getContext());
-      patterns.add<AveragePoolingWithPoolingDenominatorFusionPattern>(
-          &getContext());
       patterns.add<ScaledSumToMeanPattern>(&getContext());
+      patterns.add<SpatialMeanOptimizationPattern>(&getContext());
       patterns.add<MatmulWithBiasFusionPattern>(&getContext());
+      patterns.add<RMSNormFusionPattern>(&getContext());
 
       patterns.add<GeluFusionPattern>(&getContext());
       patterns.add<Relu6FusionPattern>(&getContext());
       patterns.add<SiluFusionPattern>(&getContext());
       patterns.add<HardsigmoidFusionPattern>(&getContext());
+      patterns.add<MishFusingPattern>(&getContext());
+      patterns.add<ReshapeBroadcastReshapeToRepeatPattern>(&getContext());
 
       GreedyRewriteConfig config;
       config.setUseTopDownTraversal(true);

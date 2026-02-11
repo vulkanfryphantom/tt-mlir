@@ -3,8 +3,25 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Supported TTNN operations organized by category (Used by GraphToIRTranslator).
+Supported TTNN operations organized by category.
+
+Used by:
+- GraphToIRTranslator (graph trace compiler)
+- JIT tracing compiler (jit_functions.py)
 """
+
+# Mapping from user-facing op names to TTIR dialect function names.
+# Most ops have the same name, but some differ (e.g., divide -> div).
+TTIR_NAME_MAP = {
+    "divide": "div",
+    "pow_tensor": "pow",
+}
+
+
+def get_ttir_name(op_name: str) -> str:
+    """Get the TTIR dialect function name for a given operation."""
+    return TTIR_NAME_MAP.get(op_name, op_name)
+
 
 # Unary operations - single input tensor
 unary_ops = [
@@ -15,16 +32,23 @@ unary_ops = [
     "rsqrt",
     "log",
     "cos",
+    "erf",
+    "erfc",
+    "sign",
     "sin",
     "ceil",
     "floor",
     "tanh",
+    "tan",
     "sigmoid",
+    "hardsigmoid",
     "relu",
+    "reciprocal",
     "gelu",
     "silu",
     "logical_not",
     "bitwise_not",
+    "reciprocal",
 ]
 
 # Binary operations - two input tensors or tensor + scalar
@@ -34,14 +58,33 @@ binary_ops = [
     "subtract",
     "divide",
     "pow_tensor",
+    "eq",
+    "ne",
+    "gt",
+    "ge",
+    "lt",
+    "le",
+    "bitwise_and",
+    "bitwise_or",
+    "bitwise_xor",
+    "maximum",
+    "minimum",
 ]
 
-# All supported operations
-all_ops = set(unary_ops + binary_ops)
+# Reduction operations - operations that reduce tensor dimensions
+reduction_ops = [
+    "sum",
+    "mean",
+    "max",
+    "min",
+]
+
+# All supported operations (excluding composite ops that need expansion)
+all_ops = set(unary_ops + binary_ops + reduction_ops)
 
 
 def is_supported(op_name: str) -> bool:
-    """Check if an operation is supported."""
+    """Check if an operation is directly supported (not requiring expansion)."""
     return op_name in all_ops
 
 
@@ -51,5 +94,7 @@ def get_op_category(op_name: str) -> str:
         return "unary"
     elif op_name in binary_ops:
         return "binary"
+    elif op_name in reduction_ops:
+        return "reduction"
     else:
         return "unsupported"

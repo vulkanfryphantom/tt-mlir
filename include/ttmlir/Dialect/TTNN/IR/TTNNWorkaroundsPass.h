@@ -276,11 +276,13 @@ public:
   static TTNNOperandsWorkarounds
   createReshapeOpOperandsWorkarounds(RankedTensorType inputType);
 
+  static TTNNOperandsWorkarounds createDropoutOpOperandsWorkarounds();
+
   static TTNNOperandsWorkarounds
   createUpdateCacheOpOperandsWorkarounds(RankedTensorType updateIndex);
 
   static TTNNOperandsWorkarounds
-  createPagedUpdateCacheOpOperandsWorkarounds(MLIRContext *context);
+  createPagedUpdateCacheOpOperandsWorkarounds(Operation *op);
 
   static TTNNOperandsWorkarounds
   createPagedFillCacheOpOperandsWorkarounds(Operation *op);

@@ -12,8 +12,6 @@
 #include <optional>
 #include <vector>
 
-#include "tt/runtime/utils.h"
-
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wcovered-switch-default"
 #include "ttmlir/Target/Common/debug_info_generated.h"
@@ -29,6 +27,7 @@ using ::tt::runtime::flatbuffer::DeviceRuntime;
 using ::tt::runtime::flatbuffer::DispatchCoreType;
 using ::tt::runtime::flatbuffer::FabricConfig;
 using ::tt::runtime::flatbuffer::HostRuntime;
+using ::tt::runtime::flatbuffer::MemoryLogLevel;
 
 /*
 MemoryBlockTable is a list of memory blocks in the following format:
@@ -180,14 +179,9 @@ struct TensorDesc {
              const ::tt::target::DataType dataType,
              const std::optional<uint32_t> itemsize = {},
              const std::optional<std::vector<uint32_t>> &stride = {},
-             const std::optional<uint64_t> physicalVolume = {})
-      : shape(shape), dataType(dataType) {
-    this->itemsize = itemsize.value_or(utils::dataTypeElementSize(dataType));
-    this->stride = stride.value_or(utils::calculateStride(shape));
-    this->physicalVolume = physicalVolume.value_or(volume());
-  }
+             const std::optional<uint64_t> physicalVolume = {});
 
-  size_t volume() const { return utils::product(shape.cbegin(), shape.cend()); }
+  size_t volume() const;
 
   size_t sizeBytes() const { return physicalVolume * itemsize; }
 
@@ -239,6 +233,10 @@ public:
   MultiProcessArgs &
   withExtraMpiArgs(const std::vector<std::string> &extraMpiArgs);
 
+  MultiProcessArgs &withControllerHostname(std::string_view hostname);
+
+  std::optional<std::string> getControllerHostname() const;
+
   std::string toArgString() const;
 
 private:
@@ -258,6 +256,8 @@ private:
   bool allowRunAsRoot_ = false;
 
   std::vector<std::string> extraMpiArgs_;
+
+  std::optional<std::string> controllerHostname_;
 };
 
 struct DistributedOptions {
@@ -302,7 +302,6 @@ struct SystemDesc : public Flatbuffer {
   const ::tt::target::SystemDesc *operator->() const { return get(); }
 };
 
-class TensorCache;
 class ProgramDescCache;
 
 struct Binary : public Flatbuffer {
@@ -343,9 +342,6 @@ struct Binary : public Flatbuffer {
   void setId(std::uint64_t id) { binaryId = id; }
   std::uint64_t id() const;
 
-  // Get the tensor cache associated with this binary
-  std::shared_ptr<TensorCache> getConstEvalTensorCache() { return tensorCache; }
-
   // Get the program descriptor cache associated with this binary
   std::shared_ptr<tt::runtime::ProgramDescCache> getProgramDescCache() {
     return programDescCache;
@@ -355,9 +351,6 @@ private:
   std::uint64_t nextBinaryId();
 
   std::uint64_t binaryId;
-
-  // The tensor cache associated with this binary
-  std::shared_ptr<TensorCache> tensorCache;
 
   // Program descriptor cache associated with this binary
   std::shared_ptr<tt::runtime::ProgramDescCache> programDescCache;
@@ -411,7 +404,6 @@ struct Tensor : public detail::RuntimeCheckedObjectImpl {
 
 private:
   std::uint64_t nextTensorGlobalId();
-
   std::uint64_t globalId;
 };
 

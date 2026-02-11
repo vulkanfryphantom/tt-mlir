@@ -4,23 +4,18 @@
 
 #include "ttmlir/Conversion/TTIRToD2M/TTIRToD2M.h"
 
-#include "ttmlir/Dialect/TTCore/IR/TTCore.h"
-#include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
-#include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
-// D2M generic/region ops
 #include "ttmlir/Asserts.h"
 #include "ttmlir/Dialect/D2M/IR/D2M.h"
 #include "ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.h"
 #include "ttmlir/Dialect/D2M/Utils/Utils.h"
-#include "ttmlir/Utils.h"
-
-#include "ttmlir/Dialect/D2M/IR/D2M.h"
-#include "ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.h"
+#include "ttmlir/Dialect/D2M/Utils/VirtualGrid.h"
+#include "ttmlir/Dialect/TTCore/IR/TTCore.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
 #include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StructuredOpsUtils.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/AffineMap.h"
@@ -28,6 +23,7 @@
 #include "mlir/IR/TypeRange.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/LogicalResult.h"
@@ -43,17 +39,24 @@ protected:
 
   D2MNamedRewriterCommon(ttcore::MemorySpace defaultInputMemSpace,
                          ttcore::MemorySpace defaultOutputMemSpace,
-                         bool ttnnMode, bool collapseTensors)
+                         bool ttnnMode, bool collapseTensors,
+                         bool enableMulticastInference)
       : memorySpaces{defaultInputMemSpace, defaultOutputMemSpace},
-        ttnnMode(ttnnMode), collapseTensors(collapseTensors) {}
+        ttnnMode(ttnnMode), collapseTensors(collapseTensors),
+        enableMulticastInference(enableMulticastInference) {}
 
   static bool isTTNNTensor(Type type) {
     auto tensor = mlir::dyn_cast<RankedTensorType>(type);
-    return tensor &&
-           mlir::isa_and_nonnull<ttnn::TTNNLayoutAttr>(tensor.getEncoding());
+    if (!tensor) {
+      return false;
+    }
+
+    return mlir::isa_and_nonnull<ttnn::TTNNLayoutAttr>(tensor.getEncoding()) ||
+           mlir::isa_and_nonnull<ttnn::TTNNNDLayoutAttr>(tensor.getEncoding());
   }
 
-  void assertTTNNLayoutSupported(ttnn::TTNNLayoutAttr ttnnLayout) const {
+  template <typename LayoutAttr>
+  void assertTTNNLayoutSupported(LayoutAttr ttnnLayout) const {
     assert(ttnnLayout.isDeviceBufferType() && "Must be a device tensor");
 
     // With these assumptions we can use the default alignment and dim
@@ -64,55 +67,154 @@ protected:
         mlir::cast<ttcore::TileType>(ttnnLayout.getElementType()).getHeight() ==
             ttcore::TileType::getDefaultShape()[0] &&
         "Only default tile shape is supported");
-    bool isBlockSharded = ttnnLayout.hasL1BufferType() &&
-                          ttnnLayout.getMemLayout().getValue() ==
-                              ttnn::TensorMemoryLayout::BlockSharded;
-    bool isInterleaved = ttnnLayout.hasInterleavedDRAMTensorMemoryLayout();
-    assert((isBlockSharded || isInterleaved) &&
-           "Only block sharded L1 or interleaved DRAM tensor memory layouts "
-           "are supported");
+    assert(
+        mlir::cast<ttcore::TileType>(ttnnLayout.getElementType()).getWidth() ==
+            ttcore::TileType::getDefaultShape()[1] &&
+        "Only default tile shape is supported");
+  }
+
+  std::tuple<AffineMap, llvm::SmallVector<int64_t>>
+  getImpliedNDGrid(mlir::ConversionPatternRewriter &rewriter,
+                   ArrayRef<int64_t> tensorShape,
+                   ttnn::TTNNNDLayoutAttr ttnnLayout) const {
+    llvm::ArrayRef<int64_t> shardShape = ttnnLayout.getMemref().getShape();
+    assert(shardShape.size() == tensorShape.size() &&
+           "shard shape and tensor shape must have same rank");
+
+    llvm::SmallVector<int64_t> impliedGrid;
+    for (size_t i = 0; i < tensorShape.size(); ++i) {
+      assert(shardShape[i] != 0 && "shard shape entry must not be zero");
+      assert(tensorShape[i] % shardShape[i] == 0 &&
+             "tensor dims must be divisible by shard dims for virtual grid");
+      impliedGrid.push_back(tensorShape[i] / shardShape[i]);
+    }
+
+    // Divide out the tile shape for the last two dimensions
+    impliedGrid[impliedGrid.size() - 1] /=
+        ttcore::TileType::getDefaultShape()[0];
+    impliedGrid[impliedGrid.size() - 2] /=
+        ttcore::TileType::getDefaultShape()[1];
+
+    llvm::SmallVector<int64_t> ttnnGridShape(ttnnLayout.getGrid().getShape());
+    auto [fwdMap, _] = ttmlir::d2m::utils::grids::createCoreVirtMaps(
+        rewriter.getContext(), impliedGrid, ttnnGridShape);
+    return {fwdMap, impliedGrid};
+  }
+
+  std::tuple<AffineMap, llvm::SmallVector<int64_t>>
+  getLegacyGrid(mlir::ConversionPatternRewriter &rewriter,
+                ttnn::TTNNLayoutAttr ttnnLayout) const {
+    bool legacyWithVirtualGrid = ttnnLayout.getMemLayout().getValue() ==
+                                     ttnn::TensorMemoryLayout::HeightSharded ||
+                                 ttnnLayout.getMemLayout().getValue() ==
+                                     ttnn::TensorMemoryLayout::WidthSharded;
+
+    llvm::SmallVector<int64_t> ttnnGridShape(ttnnLayout.getGrid().getShape());
+    if (!legacyWithVirtualGrid) {
+      return {AffineMap::get(rewriter.getContext()), ttnnGridShape};
+    }
+
+    llvm::SmallVector<int64_t> virtualGrid = ttnnGridShape;
+    if (ttnnLayout.getMemLayout().getValue() ==
+        ttnn::TensorMemoryLayout::HeightSharded) {
+      virtualGrid = {ttnnGridShape[0] * ttnnGridShape[1], 1};
+    } else {
+      virtualGrid = {1, ttnnGridShape[0] * ttnnGridShape[1]};
+    }
+    auto [fwdMap, _] = ttmlir::d2m::utils::grids::createCoreVirtMaps(
+        rewriter.getContext(), virtualGrid, ttnnGridShape);
+    return {fwdMap, virtualGrid};
+  }
+
+  std::tuple<AffineMap, llvm::SmallVector<int64_t>>
+  getGridAndAffineMapForTTNNTensor(mlir::ConversionPatternRewriter &rewriter,
+                                   RankedTensorType tensorType) const {
+
+    if (auto ttnnLayout =
+            mlir::dyn_cast<ttnn::TTNNLayoutAttr>(tensorType.getEncoding())) {
+      return getLegacyGrid(rewriter, ttnnLayout);
+    }
+
+    if (auto ndLayout =
+            mlir::dyn_cast<ttnn::TTNNNDLayoutAttr>(tensorType.getEncoding())) {
+      return getImpliedNDGrid(rewriter, tensorType.getShape(), ndLayout);
+    }
+
+    llvm_unreachable("Unsupported layout for TTNN Tensor");
+  }
+
+  DenseIntElementsAttr
+  getCollapsedIntervalsForTTNNTensor(mlir::ConversionPatternRewriter &rewriter,
+                                     Attribute ttnnLayout) const {
+    if (mlir::isa_and_nonnull<ttnn::TTNNLayoutAttr>(ttnnLayout)) {
+      auto i64Ty = IntegerType::get(rewriter.getContext(), 64);
+      auto intervalTy = RankedTensorType::get({1, 2}, i64Ty);
+      // This corresponds to collapsing all leading dimensions into the height
+      // dimension.
+      return DenseIntElementsAttr::get(intervalTy,
+                                       llvm::ArrayRef<int64_t>({0, -1}));
+    }
+
+    if (mlir::isa_and_nonnull<ttnn::TTNNNDLayoutAttr>(ttnnLayout)) {
+      auto emptyIntervalType = RankedTensorType::get(
+          {0, 2}, IntegerType::get(rewriter.getContext(), 64));
+      // There is no collapsing of dimensions for ND layouts.
+      return DenseIntElementsAttr::get(emptyIntervalType, ArrayRef<int64_t>{});
+    }
+
+    llvm_unreachable("Unsupported layout for TTNN Tensor");
+  }
+
+  template <typename LayoutAttr>
+  std::tuple<ttcore::MemorySpace, Type, ttcore::TensorMemoryLayout>
+  extractLayoutInfo(LayoutAttr layout) const {
+    return {layout.getBufferType() == ttnn::BufferType::DRAM
+                ? ttcore::MemorySpace::DeviceDRAM
+                : ttcore::MemorySpace::DeviceL1,
+            layout.getElementType(),
+            layout.getMemLayout().getValue() ==
+                    ttnn::TensorMemoryLayout::Interleaved
+                ? ttcore::TensorMemoryLayout::Interleaved
+                : ttcore::TensorMemoryLayout::Sharded};
   }
 
   RankedTensorType
   getMetalTensorFromTTNNTensor(mlir::ConversionPatternRewriter &rewriter,
                                Value value) const {
     auto tensorType = mlir::cast<mlir::RankedTensorType>(value.getType());
-    auto ttnnLayout =
-        mlir::cast<ttnn::TTNNLayoutAttr>(tensorType.getEncoding());
+    Attribute ttnnLayout = tensorType.getEncoding();
 
-    assertTTNNLayoutSupported(ttnnLayout);
+    auto [memSpace, elementType, memLayout] = [&]()
+        -> std::tuple<ttcore::MemorySpace, Type, ttcore::TensorMemoryLayout> {
+      if (auto ndLayout = mlir::dyn_cast<ttnn::TTNNNDLayoutAttr>(ttnnLayout)) {
+        return extractLayoutInfo(ndLayout);
+      }
+      if (auto layout = mlir::dyn_cast<ttnn::TTNNLayoutAttr>(ttnnLayout)) {
+        return extractLayoutInfo(layout);
+      }
+      llvm_unreachable("Unsupported layout for TTNN Tensor");
+    }();
 
-    ttcore::MemorySpace memSpace =
-        ttnnLayout.getBufferType() == ttnn::BufferType::DRAM
-            ? ttcore::MemorySpace::DeviceDRAM
-            : ttcore::MemorySpace::DeviceL1;
-
-    auto i64Ty = IntegerType::get(rewriter.getContext(), 64);
-    auto intervalTy = RankedTensorType::get({1, 2}, i64Ty);
     DenseIntElementsAttr collapsedIntervals =
-        DenseIntElementsAttr::get(intervalTy, llvm::ArrayRef<int64_t>({0, -1}));
-
-    ttcore::TensorMemoryLayout memLayout =
-        (ttnnLayout.getMemLayout().getValue() ==
-         ttnn::TensorMemoryLayout::Interleaved)
-            ? ttcore::TensorMemoryLayout::Interleaved
-            : ttcore::TensorMemoryLayout::Sharded;
-
+        getCollapsedIntervalsForTTNNTensor(rewriter, ttnnLayout);
     llvm::SmallVector<int64_t> dimAlignments(tensorType.getShape().size(), 1);
-    dimAlignments[dimAlignments.size() - 1] = 32;
-    dimAlignments[dimAlignments.size() - 2] = 32;
+    dimAlignments[dimAlignments.size() - 1] =
+        ttcore::TileType::getDefaultShape()[0];
+    dimAlignments[dimAlignments.size() - 2] =
+        ttcore::TileType::getDefaultShape()[1];
+    auto [indexAffineMap, optimalGrid] =
+        getGridAndAffineMapForTTNNTensor(rewriter, tensorType);
 
     auto metalLayout = ttcore::MetalLayoutAttr::get(
         rewriter.getContext(), tensorType.getShape(), ttcore::OOBVal::Undef,
-        memSpace, memLayout, collapsedIntervals, dimAlignments);
+        memSpace, memLayout, collapsedIntervals, dimAlignments, indexAffineMap);
 
     llvm::SmallVector<int64_t> unshardedShape =
         metalLayout.getPhysicalShape(ttcore::TileType::getDefaultShape());
 
     llvm::SmallVector<int64_t> shardedShape = metalLayout.getDeviceShape(
-        ttnnLayout.getGrid().getShape(), ttcore::TileType::getDefaultShape());
+        optimalGrid, ttcore::TileType::getDefaultShape());
 
-    Type elementType = ttnnLayout.getElementType();
     return mlir::RankedTensorType::get(shardedShape, elementType, metalLayout);
   }
 
@@ -120,12 +222,32 @@ protected:
   // information with a simple 1x1 grid; actual grid optimization and proper
   // dimension alignments are computed later in the D2MGridSelection pass.
   Value createOptimalLayoutOp(Value value, ttcore::MemorySpace memSpace,
-                              bool tiled,
+                              bool tiled, bool noCollapse,
                               mlir::ConversionPatternRewriter &rewriter) const {
-    if (isTTNNTensor(value.getType())) {
+    bool isTTNN = isTTNNTensor(value.getType());
+    if (isTTNN) {
       assert(ttnnMode && "Unexpected TTNN tensor as op operand");
-      return rewriter.create<ttir::TTNNMetalLayoutCastOp>(
-          value.getLoc(), getMetalTensorFromTTNNTensor(rewriter, value), value);
+      auto metalTensorType = getMetalTensorFromTTNNTensor(rewriter, value);
+      auto metalCastOp = rewriter.create<ttir::TTNNMetalLayoutCastOp>(
+          value.getLoc(), metalTensorType, value);
+
+      ttcore::MemorySpace metalTensorMemSpace =
+          mlir::cast<ttcore::MetalLayoutAttr>(metalTensorType.getEncoding())
+              .getMemorySpace();
+      if (metalTensorMemSpace == ttcore::MemorySpace::DeviceL1) {
+        // Reblock L1 operand to unit grid to align with other operands while
+        // preserving original TTNN tensor shape. These views will be removed in
+        // GridSelection by insertTTNNDRAMStreams().
+        llvm::SmallVector<int64_t> unitGrid(
+            metalTensorType.getShape().size() / 2, 1);
+        auto unitReblockingView = rewriter.create<d2m::ViewLayoutOp>(
+            value.getLoc(),
+            d2m::utils::reblockTensor(metalTensorType, unitGrid),
+            metalCastOp->getResult(0));
+        return unitReblockingView.getResult();
+      }
+      // For DRAM operands, we can return the metal cast result directly.
+      return metalCastOp->getResult(0);
     }
 
     auto tensorType = mlir::cast<mlir::RankedTensorType>(value.getType());
@@ -141,16 +263,28 @@ protected:
     }
 
     ttcore::MetalLayoutAttr layout;
-    if (!collapseTensors) {
+    if (!collapseTensors || noCollapse) {
       auto emptyIntervalType = RankedTensorType::get(
           {0, 2}, IntegerType::get(rewriter.getContext(), 64));
 
       DenseIntElementsAttr emptyCollapseIntervals =
           DenseIntElementsAttr::get(emptyIntervalType, ArrayRef<int64_t>{});
 
+      // For ND uncollapsed shapes, instantiate a core virtual grid map that
+      // collapses the default ND unit grid to a 2D unit grid. These mappings
+      // will be replaced if the layout is optimized in GridSelection.
+      AffineMap coreVirtMap = AffineMap::get(rewriter.getContext());
+      if (logicalShape.size() > 2) {
+        llvm::SmallVector<int64_t> unitGrid(logicalShape.size(), 1);
+        coreVirtMap = ttmlir::d2m::utils::grids::createCoreVirtMaps(
+                          rewriter.getContext(), unitGrid, {1, 1})
+                          .first;
+      }
+
       layout = ttcore::MetalLayoutAttr::get(
           rewriter.getContext(), logicalShape, ttcore::OOBVal::Undef, memSpace,
-          ttcore::TensorMemoryLayout::Sharded, emptyCollapseIntervals);
+          ttcore::TensorMemoryLayout::Sharded, emptyCollapseIntervals,
+          coreVirtMap);
 
     } else {
       layout = ttcore::MetalLayoutAttr::get(
@@ -179,17 +313,17 @@ protected:
   // happens later in the D2MGridSelection pass.
   std::array<mlir::SmallVector<Value>, 2> toLayoutOperandsAndResults(
       mlir::ConversionPatternRewriter &rewriter,
-      std::array<mlir::SmallVector<Value>, 2> operandsAndResults,
-      bool tiled) const {
+      std::array<mlir::SmallVector<Value>, 2> operandsAndResults, bool tiled,
+      bool noCollapse = false) const {
     std::array<mlir::SmallVector<Value>, 2> result;
 
     for (Value operand : operandsAndResults[0]) {
-      result[0].push_back(
-          createOptimalLayoutOp(operand, memorySpaces[0], tiled, rewriter));
+      result[0].push_back(createOptimalLayoutOp(operand, memorySpaces[0], tiled,
+                                                noCollapse, rewriter));
     }
     for (Value operand : operandsAndResults[1]) {
-      result[1].push_back(
-          createOptimalLayoutOp(operand, memorySpaces[1], tiled, rewriter));
+      result[1].push_back(createOptimalLayoutOp(operand, memorySpaces[1], tiled,
+                                                noCollapse, rewriter));
     }
 
     return result;
@@ -208,17 +342,17 @@ protected:
                                             output);
   }
 
-  // Common need to navigate DPS (<inputs>;<inits>) operand split:
-  // note that this requires only 'getDpsInits()' to be available.
-  template <typename Adaptor>
-  static std::array<mlir::SmallVector<Value>, 2>
-  splitDpsSignature(Adaptor adaptor, size_t numDPSInits) {
-    auto numOperands = adaptor.getOperands().size();
-    assert(numDPSInits <= numOperands && "expected numDPSInits <= numOperands");
-    auto numInputs = numOperands - numDPSInits;
-    mlir::ValueRange inputs = adaptor.getOperands().take_front(numInputs);
-    mlir::ValueRange outputs = adaptor.getOperands().drop_front(numInputs);
-    return {inputs, outputs};
+  static llvm::SmallVector<mlir::Value>
+  createDpsOutputs(Location loc, OpBuilder builder,
+                   ArrayRef<RankedTensorType> types) {
+    llvm::SmallVector<mlir::Value> dpsOutputs;
+    dpsOutputs.reserve(types.size());
+    for (auto type : types) {
+      ttir::EmptyOp empty = builder.create<ttir::EmptyOp>(
+          loc, type.getShape(), type.getElementType(), type.getEncoding());
+      dpsOutputs.push_back(empty);
+    }
+    return dpsOutputs;
   }
 
   static SmallVector<mlir::AffineMap>
@@ -250,11 +384,44 @@ protected:
     return r;
   }
 
-  static SmallVector<Value> createBlockArguments(mlir::OpBuilder &builder,
-                                                 mlir::Block *block,
-                                                 mlir::Location loc,
-                                                 mlir::TypeRange inputs,
-                                                 mlir::TypeRange outputs) {
+  // Get grid dimension indices where multicast should happen.
+  // Multicast is needed on grid dimensions where the indexing map has a
+  // parallel iterator type. Returns empty vector if no multicast is needed.
+  static SmallVector<int64_t> getMulticastGridDims(AffineMap indexingMap,
+                                                   ArrayAttr iteratorTypes) {
+    SmallVector<int64_t> mcastGridDims;
+
+    // Iterate over the indexing map results (one per grid dimension).
+    bool foundReductionDims = false;
+    for (auto [gridDim, expr] : llvm::enumerate(indexingMap.getResults())) {
+      if (auto dimExpr = mlir::dyn_cast<AffineDimExpr>(expr)) {
+        int64_t iterDimPos = dimExpr.getPosition();
+
+        // Check if this iterator dimension is a parallel dimension
+        auto iterType =
+            mlir::cast<ttcore::IteratorTypeAttr>(iteratorTypes[iterDimPos]);
+        if (iterType.getValue() == ttcore::IteratorType::Parallel) {
+          // This grid dimension needs multicast
+          mcastGridDims.push_back(static_cast<int64_t>(gridDim));
+        } else if (iterType.getValue() == ttcore::IteratorType::Reduction) {
+          foundReductionDims = true;
+        }
+      }
+    }
+
+    // if no reduction dimensions are found, return empty vector to signal
+    // multicast is not possible
+    if (!foundReductionDims) {
+      return SmallVector<int64_t>();
+    }
+    return mcastGridDims;
+  }
+
+  static SmallVector<Value>
+  createBlockArguments(mlir::OpBuilder &builder, mlir::Block *block,
+                       mlir::Location loc, mlir::TypeRange inputs,
+                       mlir::TypeRange outputs, d2m::GenericOp generic,
+                       bool enableMulticastInference) {
     auto fn = [&](Type t) {
       mlir::RankedTensorType tensorType = mlir::cast<mlir::RankedTensorType>(t);
       ttcore::MetalLayoutAttr layout =
@@ -269,13 +436,78 @@ protected:
     llvm::for_each(mlir::TypeRange(outputs), fn);
 
     SmallVector<Value> operands;
-    for (auto arg : block->getArguments()) {
-      Value acquire =
-          (arg.getArgNumber() < inputs.size())
-              ? builder.create<d2m::WaitOp>(loc, arg).getResult()
-              : builder.create<d2m::ReserveOp>(loc, arg).getResult();
-      operands.push_back(acquire);
+
+    // Process input operands - create remote_load operations using result
+    // form.
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      BlockArgument cbArg = block->getArgument(i);
+      auto cbType = mlir::cast<d2m::CBType>(cbArg.getType());
+      Type shardType = cbType.getUnderlying();
+
+      // Get the indexing map for this operand
+      AffineMap indexingMap = generic.getIndexingMap(i);
+
+      // Build grid indices from the indexing map
+      SmallVector<Value> indices =
+          d2m::utils::buildGridIndices(builder, loc, indexingMap);
+
+      // Get the generic operand (the remote memref/tensor)
+      Value genericOperand = generic->getOperand(i);
+
+      // Check if we should use high-level multicast form
+      SmallVector<int64_t> mcastGridDims;
+      if (enableMulticastInference) {
+        mcastGridDims =
+            getMulticastGridDims(indexingMap, generic.getIteratorTypes());
+      }
+
+      // Create a buffer for the load result
+      auto tensorType = mlir::cast<RankedTensorType>(shardType);
+      auto bufferOp = builder.create<tensor::EmptyOp>(
+          loc, tensorType.getShape(), tensorType.getElementType());
+      Value buffer = bufferOp.getResult();
+
+      Value loadResult;
+      if (!mcastGridDims.empty()) {
+        // Build mcast dimension indices (constant Values) for the grid
+        // dimensions that need multicast
+        SmallVector<Value> mcastDims;
+        for (int64_t gridDim : mcastGridDims) {
+          mcastDims.push_back(
+              builder.create<arith::ConstantIndexOp>(loc, gridDim));
+        }
+
+        // Create remote_load with high-level multicast form
+        loadResult =
+            builder
+                .create<d2m::RemoteLoadOp>(loc, shardType, buffer,
+                                           genericOperand, indices, mcastDims)
+                .getResult();
+      } else {
+        // Create remote_load without multicast (original behavior)
+        loadResult = builder
+                         .create<d2m::RemoteLoadOp>(loc, shardType, buffer,
+                                                    genericOperand, indices)
+                         .getResult();
+      }
+
+      operands.push_back(loadResult);
     }
+
+    // Process output operands - create tensor.empty operations
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      auto cbArg = block->getArgument(inputs.size() + i);
+      auto cbType = mlir::cast<d2m::CBType>(cbArg.getType());
+      auto shardType = cbType.getUnderlying();
+
+      // Create tensor.empty with identical result type
+      auto tensorType = mlir::cast<RankedTensorType>(shardType);
+      auto emptyOp = builder.create<tensor::EmptyOp>(
+          loc, tensorType.getShape(), tensorType.getElementType());
+
+      operands.push_back(emptyOp.getResult());
+    }
+
     return operands;
   }
 
@@ -301,6 +533,9 @@ protected:
 
   // Automatically collapse higher-rank tensors to 2D.
   bool collapseTensors;
+
+  // Enable automatic multicast inference for reduction operations.
+  bool enableMulticastInference;
 };
 } // namespace
 
@@ -319,33 +554,196 @@ public:
       const TypeConverter &typeConverter, mlir::MLIRContext *ctx,
       ttcore::MemorySpace defaultInputMemSpace,
       ttcore::MemorySpace defaultOutputMemSpace, bool ttnnMode,
-      bool collapseTensors)
+      bool collapseTensors, bool enableMulticastInference)
       : OpConversionPattern<ConcreteOp>(typeConverter, ctx),
         D2MNamedRewriterCommon(defaultInputMemSpace, defaultOutputMemSpace,
-                               ttnnMode, collapseTensors) {}
+                               ttnnMode, collapseTensors,
+                               enableMulticastInference) {}
 
 private:
   static constexpr bool isComparisonOp =
-      std::is_same_v<TileOp, d2m::TileEqzOp> ||
-      std::is_same_v<TileOp, d2m::TileNezOp> ||
-      std::is_same_v<TileOp, d2m::TileGtzOp> ||
-      std::is_same_v<TileOp, d2m::TileGezOp> ||
-      std::is_same_v<TileOp, d2m::TileLtzOp> ||
-      std::is_same_v<TileOp, d2m::TileLezOp>;
+      std::is_same_v<ConcreteOp, ttir::EqualOp> ||
+      std::is_same_v<ConcreteOp, ttir::NotEqualOp> ||
+      std::is_same_v<ConcreteOp, ttir::GreaterThanOp> ||
+      std::is_same_v<ConcreteOp, ttir::GreaterEqualOp> ||
+      std::is_same_v<ConcreteOp, ttir::LessThanOp> ||
+      std::is_same_v<ConcreteOp, ttir::LessEqualOp>;
+
+  static std::pair<SmallVector<mlir::AffineMap>,
+                   SmallVector<d2m::TileBcastType>>
+  getImplicitBcastInfo(mlir::OpBuilder &builder, ArrayRef<Value> inputs,
+                       ArrayRef<Value> outputs) {
+    const size_t numInputs = inputs.size();
+    // Support binary (2 inputs) and ternary (3 inputs) ops.
+    if ((numInputs != 2 && numInputs != 3) || outputs.size() != 1) {
+      return {
+          {},
+          SmallVector<d2m::TileBcastType>(numInputs, d2m::TileBcastType::None)};
+    }
+
+    const auto outType =
+        mlir::cast<mlir::RankedTensorType>(outputs[0].getType());
+    const int outRank = static_cast<int>(outType.getRank());
+    TT_assert(outRank >= 2);
+    const auto outShape = outType.getShape();
+
+    // Gather input types, ranks, and shapes.
+    SmallVector<mlir::RankedTensorType> inputTypes;
+    SmallVector<int> inputRanks;
+    SmallVector<ArrayRef<int64_t>> inputShapes;
+    int maxInputRank = 0;
+    for (Value input : inputs) {
+      auto type = mlir::cast<mlir::RankedTensorType>(input.getType());
+      inputTypes.push_back(type);
+      int rank = static_cast<int>(type.getRank());
+      inputRanks.push_back(rank);
+      inputShapes.push_back(type.getShape());
+      maxInputRank = std::max(maxInputRank, rank);
+    }
+    TT_assert(outRank == maxInputRank);
+
+    // Collapsing is disabled for implicit bcast, affine maps for both
+    // d2m.generic and linalg.generic are derived from the logical shape.
+    SmallVector<SmallVector<mlir::AffineExpr>> inputExprs(
+        numInputs, SmallVector<mlir::AffineExpr>(outRank));
+
+    // Deduce output shape and build affine indexing maps for broadcasting.
+    // We iterate right-to-left (innermost to outermost) to align dimensions
+    // per NumPy semantics. Lower-rank inputs are implicitly unsqueezed with
+    // leading 1s. For each dim, we validate compatibility and mark inputs
+    // needing broadcast with constant-0 affine exprs (locked index).
+    SmallVector<int64_t> deducedShape(outRank, -1);
+    for (int i = -1; i >= -outRank; i--) {
+      const int outDim = outRank + i;
+
+      // Gather dim sizes for all inputs (-1 for missing dims in lower-rank
+      // tensors).
+      SmallVector<int64_t> dimSizes;
+      for (size_t j = 0; j < numInputs; ++j) {
+        const int inputDim = inputRanks[j] + i;
+        dimSizes.push_back((inputDim >= 0) ? inputShapes[j][inputDim] : -1);
+      }
+
+      // NumPy broadcasting: dims of 1 or -1 can broadcast, others must match.
+      int64_t maxDimSize = -1;
+      for (int64_t dimSize : dimSizes) {
+        if (dimSize != -1 && dimSize != 1) {
+          if (maxDimSize == -1) {
+            maxDimSize = dimSize;
+          } else {
+            TT_assertv(dimSize == maxDimSize,
+                       "Incompatible bcast dims {} & {}.", dimSize, maxDimSize);
+          }
+        }
+      }
+      if (maxDimSize == -1) {
+        maxDimSize = 1;
+      }
+
+      // Set affine expr: constant 0 for broadcast dims, dim expr otherwise.
+      for (size_t j = 0; j < numInputs; ++j) {
+        const int inputDim = inputRanks[j] + i;
+        const bool needsBcast =
+            (dimSizes[j] == -1) || (dimSizes[j] == 1 && maxDimSize != 1);
+        inputExprs[j][outDim] = needsBcast ? builder.getAffineConstantExpr(0)
+                                           : builder.getAffineDimExpr(inputDim);
+      }
+
+      deducedShape[outDim] = maxDimSize;
+    }
+
+    TT_assert(llvm::equal(deducedShape, outShape));
+
+    auto getTileBcastType =
+        [](ArrayRef<mlir::AffineExpr> exprs) -> d2m::TileBcastType {
+      const size_t rank = exprs.size();
+      // Index locked for W -> Col/Scalar tile.
+      const bool isColTile = mlir::isa<AffineConstantExpr>(exprs[rank - 1]);
+      // Index locked for H -> Row/Scalar tile.
+      const bool isRowTile = mlir::isa<AffineConstantExpr>(exprs[rank - 2]);
+
+      if (isColTile && isRowTile) {
+        return d2m::TileBcastType::Scalar;
+      }
+      if (isColTile) {
+        return d2m::TileBcastType::Col;
+      }
+      if (isRowTile) {
+        return d2m::TileBcastType::Row;
+      }
+      return d2m::TileBcastType::None;
+    };
+
+    SmallVector<d2m::TileBcastType> tileBcastTypes;
+    SmallVector<mlir::AffineMap> indexingMaps;
+    for (size_t j = 0; j < numInputs; ++j) {
+      tileBcastTypes.push_back(getTileBcastType(inputExprs[j]));
+      indexingMaps.push_back(
+          AffineMap::get(outRank, 0, inputExprs[j], builder.getContext()));
+    }
+    indexingMaps.push_back(builder.getMultiDimIdentityMap(outRank));
+
+    return {indexingMaps, tileBcastTypes};
+  }
 
   void createComputeRegion(mlir::OpBuilder &bbBuilder, mlir::Location bbLoc,
                            mlir::ValueRange bbArgs,
                            mlir::ConversionPatternRewriter &rewriter,
                            mlir::Location loc, const size_t numInputs,
-                           const size_t numOutputs) const {
-    mlir::ValueRange operands = bbArgs.take_front(numInputs);
+                           const size_t numOutputs,
+                           ArrayRef<d2m::TileBcastType> tileBcastTypes,
+                           ArrayRef<NamedAttribute> opAttrs = {}) const {
+    auto operands = llvm::to_vector(bbArgs.take_front(numInputs));
     mlir::TypeRange resultTypes = bbArgs.take_back(numOutputs);
+
+    // Apply broadcast to all operands that need it.
+    for (size_t i = 0; i < numInputs && i < tileBcastTypes.size(); ++i) {
+      if (tileBcastTypes[i] != d2m::TileBcastType::None) {
+        operands[i] = bbBuilder.create<d2m::TileBcastOp>(
+            loc, resultTypes, operands[i], tileBcastTypes[i]);
+      }
+    }
 
     mlir::Value yield;
     if constexpr (isComparisonOp) {
       // For comparison ops, first subtract then compare with zero.
       yield = bbBuilder.create<d2m::TileSubOp>(loc, resultTypes, operands);
       yield = bbBuilder.create<TileOp>(loc, resultTypes, yield);
+    } else if constexpr (std::is_same_v<ConcreteOp, ttir::ClampTensorOp>) {
+      // Decompose into maximum(input, min) then minimum(result, max).
+      yield = bbBuilder.create<d2m::TileMaximumOp>(
+          loc, resultTypes, ValueRange{operands[0], operands[1]});
+      yield = bbBuilder.create<d2m::TileMinimumOp>(
+          loc, resultTypes, ValueRange{yield, operands[2]});
+    } else if constexpr (std::is_same_v<ConcreteOp, ttir::ClampScalarOp>) {
+      yield =
+          bbBuilder.create<TileOp>(loc, resultTypes[0], operands[0], opAttrs);
+    } else if constexpr (std::is_same_v<ConcreteOp, ttir::LogicalAndOp>) {
+      // LogicalAnd: NEZ(a) * NEZ(b) - both must be non-zero.
+      auto nezA =
+          bbBuilder.create<d2m::TileNezOp>(loc, resultTypes, operands[0]);
+      auto nezB =
+          bbBuilder.create<d2m::TileNezOp>(loc, resultTypes, operands[1]);
+      yield = bbBuilder.create<d2m::TileMulOp>(loc, resultTypes,
+                                               ValueRange{nezA, nezB});
+    } else if constexpr (std::is_same_v<ConcreteOp, ttir::LogicalOrOp>) {
+      // LogicalOr: NEZ(NEZ(a) + NEZ(b)) - at least one must be non-zero.
+      auto nezA =
+          bbBuilder.create<d2m::TileNezOp>(loc, resultTypes, operands[0]);
+      auto nezB =
+          bbBuilder.create<d2m::TileNezOp>(loc, resultTypes, operands[1]);
+      auto sum = bbBuilder.create<d2m::TileAddOp>(loc, resultTypes,
+                                                  ValueRange{nezA, nezB});
+      yield = bbBuilder.create<d2m::TileNezOp>(loc, resultTypes, sum);
+    } else if constexpr (std::is_same_v<ConcreteOp, ttir::LogicalXorOp>) {
+      // LogicalXor: NEZ(NEZ(a) - NEZ(b)) - exactly one must be non-zero.
+      auto nezA =
+          bbBuilder.create<d2m::TileNezOp>(loc, resultTypes, operands[0]);
+      auto nezB =
+          bbBuilder.create<d2m::TileNezOp>(loc, resultTypes, operands[1]);
+      auto diff = bbBuilder.create<d2m::TileSubOp>(loc, resultTypes,
+                                                   ValueRange{nezA, nezB});
+      yield = bbBuilder.create<d2m::TileNezOp>(loc, resultTypes, diff);
     } else {
       yield = bbBuilder.create<TileOp>(loc, resultTypes, operands);
     }
@@ -358,21 +756,34 @@ private:
                   mlir::ConversionPatternRewriter &rewriter) const final {
     mlir::Location loc = op->getLoc();
 
-    auto [origInputs, origOutputs] =
-        splitDpsSignature(adaptor, op.getDpsInits().size());
+    auto origOutputs =
+        createDpsOutputs(loc, rewriter, {op.getResult().getType()});
+    SmallVector<Value> origInputs = adaptor.getOperands();
+
+    SmallVector<mlir::AffineMap> bcastIndexingMaps;
+    SmallVector<d2m::TileBcastType> tileBcastTypes;
+    std::tie(bcastIndexingMaps, tileBcastTypes) =
+        getImplicitBcastInfo(rewriter, origInputs, origOutputs);
+
+    const bool isImplicitBcast = llvm::any_of(tileBcastTypes, [](auto type) {
+      return type != d2m::TileBcastType::None;
+    });
+
     auto [inputs, outputs] =
         toLayoutOperandsAndResults(rewriter, {origInputs, origOutputs},
-                                   /*tiled*/ true);
+                                   /*tiled*/ true, isImplicitBcast);
     const std::size_t numInputs = inputs.size();
     const std::size_t numOutputs = outputs.size();
     const std::size_t numOperands = (numInputs + numOutputs);
-    assert(numOperands == op->getNumOperands());
 
     const std::size_t physicalRank =
         ttcore::getDeviceLayout(outputs[0]).getRank() / 2;
 
-    SmallVector<mlir::AffineMap> indexingMaps =
-        getAffineMapsArray(rewriter, numOperands, physicalRank);
+    auto indexingMaps =
+        isImplicitBcast
+            ? bcastIndexingMaps
+            : getAffineMapsArray(rewriter, numOperands, physicalRank);
+
     SmallVector<mlir::Attribute> iteratorTypes =
         getIteratorTypesArray(rewriter, physicalRank);
 
@@ -391,15 +802,25 @@ private:
       // Populate 'block'.
       {
         auto blockArgsVec = createBlockArguments(
-            rewriter, block, loc, TypeRange(inputs), TypeRange(outputs));
+            rewriter, block, loc, TypeRange(inputs), TypeRange(outputs),
+            generic, enableMulticastInference);
         ArrayRef<Value> blockArgs(blockArgsVec);
 
         // Create 'linalg.generic' accepting 'blockArgs'.
+        auto linalgIndexingMaps =
+            isImplicitBcast
+                ? bcastIndexingMaps
+                : getAffineMapsArray(rewriter, numOperands, physicalRank);
 
-        SmallVector<mlir::AffineMap> linalgIndexingMaps =
-            getAffineMapsArray(rewriter, numOperands, physicalRank);
         SmallVector<mlir::utils::IteratorType> linalgIteratorTypes =
             iteratorTypeTTIRToLinalg(rewriter, iteratorTypes);
+
+        // Collect attributes to forward to tile ops (e.g., min/max for clamp).
+        SmallVector<NamedAttribute> opAttrs;
+        if constexpr (std::is_same_v<ConcreteOp, ttir::ClampScalarOp>) {
+          opAttrs.push_back(rewriter.getNamedAttr("min", op.getMinAttr()));
+          opAttrs.push_back(rewriter.getNamedAttr("max", op.getMaxAttr()));
+        }
 
         auto linalgGeneric = rewriter.create<mlir::linalg::GenericOp>(
             loc,
@@ -412,10 +833,28 @@ private:
             [&](mlir::OpBuilder &bbBuilder, mlir::Location bbLoc,
                 mlir::ValueRange bbArgs) {
               createComputeRegion(bbBuilder, bbLoc, bbArgs, rewriter, loc,
-                                  numInputs, numOutputs);
+                                  numInputs, numOutputs, tileBcastTypes,
+                                  opAttrs);
             });
 
-        rewriter.create<d2m::YieldOp>(loc, linalgGeneric->getResults());
+        // Insert remote_store operations for each output before yield
+        SmallVector<Value> storeResults;
+        for (size_t outputIdx = 0; outputIdx < numOutputs; ++outputIdx) {
+          size_t operandIdx = numInputs + outputIdx;
+          AffineMap indexingMap = generic.getIndexingMap(operandIdx);
+          SmallVector<Value> indices =
+              d2m::utils::buildGridIndices(rewriter, loc, indexingMap);
+          Value genericOperand = generic->getOperand(operandIdx);
+          Value result = linalgGeneric->getResult(outputIdx);
+          Value storeResult =
+              rewriter
+                  .create<d2m::RemoteStoreOp>(loc, genericOperand.getType(),
+                                              genericOperand, indices, result)
+                  .getResult();
+          storeResults.push_back(storeResult);
+        }
+
+        rewriter.create<d2m::YieldOp>(loc, storeResults);
       }
     }
     rewriter.finalizeOpModification(generic);
@@ -458,10 +897,11 @@ public:
       const TypeConverter &typeConverter, mlir::MLIRContext *ctx,
       ttcore::MemorySpace defaultInputMemSpace,
       ttcore::MemorySpace defaultOutputMemSpace, bool ttnnMode,
-      bool collapseTensors)
+      bool collapseTensors, bool enableMulticastInference)
       : OpConversionPattern<ConcreteOp>(typeConverter, ctx),
         D2MNamedRewriterCommon(defaultInputMemSpace, defaultOutputMemSpace,
-                               ttnnMode, collapseTensors) {}
+                               ttnnMode, collapseTensors,
+                               enableMulticastInference) {}
 
 private:
   LogicalResult
@@ -472,13 +912,13 @@ private:
     mlir::MLIRContext *ctx = rewriter.getContext();
     mlir::Location loc = op->getLoc();
 
-    auto [origInputs, origOutputs] =
-        splitDpsSignature(adaptor, op.getDpsInits().size());
+    auto origInputs = adaptor.getOperands();
+    auto origOutputs =
+        createDpsOutputs(loc, rewriter, {op.getResult().getType()});
     SmallVector<mlir::Value> newInputs(origInputs.begin(), origInputs.end());
     newInputs.emplace_back(createScaler(
         rewriter, loc,
-        mlir::cast<mlir::RankedTensorType>(origInputs.front().getType())
-            .getElementType()));
+        mlir::cast<mlir::RankedTensorType>(origInputs.front().getType())));
     auto [inputs, outputs] =
         toLayoutOperandsAndResults(rewriter, {newInputs, origOutputs},
                                    /*tiled*/ true);
@@ -486,9 +926,6 @@ private:
     const std::size_t numInputs = inputs.size();
     const std::size_t numOutputs = outputs.size();
     const std::size_t numOperands = (numInputs + numOutputs);
-
-    // Minus 1 for the scaler operand.
-    assert((numOperands - 1) == op->getNumOperands());
 
     const std::size_t physicalRank =
         ttcore::getDeviceLayout(outputs[0]).getRank() / 2;
@@ -513,7 +950,8 @@ private:
       // Populate 'block'.
       {
         auto blockArgsVec = createBlockArguments(
-            rewriter, block, loc, TypeRange(inputs), TypeRange(outputs));
+            rewriter, block, loc, TypeRange(inputs), TypeRange(outputs),
+            generic, enableMulticastInference);
         ArrayRef<Value> blockArgs(blockArgsVec);
         assert(blockArgs.size() == numOperands);
 
@@ -539,7 +977,8 @@ private:
             loc,
             /* result tensor types */
             llvm::to_vector(
-                mlir::ValueRange(blockArgs.take_back(numOutputs)).getTypes()),
+                static_cast<mlir::ValueRange>(blockArgs.take_back(numOutputs))
+                    .getTypes()),
             /* inputs */ blockArgs.take_front(numInputs),
             /* outputs */ blockArgs.take_back(numOutputs), linalgIndexingMaps,
             linalgIteratorTypes,
@@ -552,7 +991,24 @@ private:
               bbBuilder.create<mlir::linalg::YieldOp>(bbLoc, yield);
             });
 
-        rewriter.create<d2m::YieldOp>(loc, linalgGeneric->getResults());
+        // Insert remote_store operations for each output before yield
+        SmallVector<Value> storeResults;
+        for (size_t outputIdx = 0; outputIdx < numOutputs; ++outputIdx) {
+          size_t operandIdx = numInputs + outputIdx;
+          AffineMap indexingMap = generic.getIndexingMap(operandIdx);
+          SmallVector<Value> indices =
+              d2m::utils::buildGridIndices(rewriter, loc, indexingMap);
+          Value genericOperand = generic->getOperand(operandIdx);
+          Value result = linalgGeneric->getResult(outputIdx);
+          Value storeResult =
+              rewriter
+                  .create<d2m::RemoteStoreOp>(loc, genericOperand.getType(),
+                                              genericOperand, indices, result)
+                  .getResult();
+          storeResults.push_back(storeResult);
+        }
+
+        rewriter.create<d2m::YieldOp>(loc, storeResults);
       }
     }
     rewriter.finalizeOpModification(generic);
@@ -617,15 +1073,38 @@ private:
   // Create a reduction scaler value for a given type of tensor operand
   // (at the current 'builder' insertion point).
   static mlir::Value createScaler(mlir::OpBuilder &builder, mlir::Location loc,
-                                  mlir::Type elementType) {
-    mlir::RankedTensorType scalerType =
-        RankedTensorType::get(ttcore::TileType::getDefaultShape(), elementType);
+                                  mlir::RankedTensorType inputType) {
 
+    Type elementType = inputType.getElementType();
+    Attribute encoding = nullptr;
+
+    // If input has TTNNLayoutAttr, create scaler with matching layout.
+    // This ensures the scaler goes through TTNNMetalLayoutCastOp path.
+    if (auto ttnnLayout = mlir::dyn_cast_if_present<ttnn::TTNNLayoutAttr>(
+            inputType.getEncoding())) {
+      // Create a 1x1 grid TTNNLayoutAttr for the scaler.
+      auto grid = ttcore::GridAttr::get(builder.getContext(), {1, 1});
+      auto tileType = ttcore::TileType::get(
+          elementType, ttcore::TileType::getDefaultShape());
+      auto memref =
+          MemRefType::get({1, 1}, tileType, MemRefLayoutAttrInterface{},
+                          ttnnLayout.getMemref().getMemorySpace());
+      encoding = ttnn::TTNNLayoutAttr::get(
+          builder.getContext(), builder.getMultiDimIdentityMap(2), grid, memref,
+          ttnnLayout.getMemLayout(),
+          /*tensorMesh=*/nullptr, /*ignorePhysicalLayout=*/false,
+          /*exactGrid=*/true);
+    }
+
+    mlir::RankedTensorType scalerType = RankedTensorType::get(
+        ttcore::TileType::getDefaultShape(), elementType, encoding);
+
+    // d2m.full requires fill_value to be 32-bit float or 32-bit integer.
     mlir::Attribute one;
     if (mlir::isa<mlir::FloatType>(elementType)) {
-      one = mlir::FloatAttr::get(elementType, 1.0);
+      one = mlir::FloatAttr::get(builder.getF32Type(), 1.0);
     } else if (mlir::isa<mlir::IntegerType>(elementType)) {
-      one = mlir::IntegerAttr::get(elementType, 1);
+      one = mlir::IntegerAttr::get(builder.getI32Type(), 1);
     } else {
       llvm_unreachable("unexpected input element type");
     }
@@ -698,10 +1177,11 @@ public:
   D2MMatmulRewriter(const TypeConverter &typeConverter, mlir::MLIRContext *ctx,
                     ttcore::MemorySpace defaultInputMemSpace,
                     ttcore::MemorySpace defaultOutputMemSpace, bool ttnnMode,
-                    bool collapseTensors)
+                    bool collapseTensors, bool enableMulticastInference)
       : OpConversionPattern<ConcreteOp>(typeConverter, ctx),
         D2MNamedRewriterCommon(defaultInputMemSpace, defaultOutputMemSpace,
-                               ttnnMode, collapseTensors) {}
+                               ttnnMode, collapseTensors,
+                               enableMulticastInference) {}
 
 private:
   LogicalResult
@@ -711,17 +1191,26 @@ private:
 
     mlir::Location loc = op->getLoc();
 
-    auto [origInputs, origOutputs] =
-        splitDpsSignature(adaptor, op.getDpsInits().size());
+    auto origOutputs =
+        createDpsOutputs(loc, rewriter, {op.getResult().getType()});
+    auto origInputs = adaptor.getOperands();
+
+    // For higher-rank matmuls (rank > 2), don't collapse batch dimensions.
+    // This preserves the ND structure for proper batch dimension handling.
+    // Note: checkPreconditions() guarantees both inputs have the same rank.
+    auto inputTensorType =
+        mlir::cast<RankedTensorType>(origInputs[0].getType());
+    bool noCollapse = (inputTensorType.getRank() > 2);
+
     auto [inputs, outputs] = toLayoutOperandsAndResults(
-        rewriter, {origInputs, origOutputs}, /*tiled*/ true);
+        rewriter, {origInputs, origOutputs}, /*tiled*/ true, noCollapse);
 
     const std::size_t numInputs = inputs.size();
     const std::size_t numOutputs = outputs.size();
     const std::size_t numOperands = (numInputs + numOutputs);
 
-    assert(numOperands == op->getNumOperands());
-
+    // Device layout doubles the rank (logical dimensions + device grid
+    // dimensions).
     const std::size_t physicalRank =
         ttcore::getDeviceLayout(outputs[0]).getRank() / 2;
 
@@ -747,7 +1236,8 @@ private:
       // Populate 'block'.
       {
         auto blockArgsVec = createBlockArguments(
-            rewriter, block, loc, TypeRange(inputs), TypeRange(outputs));
+            rewriter, block, loc, TypeRange(inputs), TypeRange(outputs),
+            generic, enableMulticastInference);
         ArrayRef<Value> blockArgs(blockArgsVec);
 
         // Delegate next level of nesting to a "block" op.
@@ -756,8 +1246,26 @@ private:
           rewriter.create<TileOp>(loc,
                                   /* resultTypes */ mlir::TypeRange(),
                                   /* operands */ blockArgs);
+
+          // Insert remote_store operations for each output before yield
+          SmallVector<Value> storeResults;
+          for (size_t outputIdx = 0; outputIdx < numOutputs; ++outputIdx) {
+            size_t operandIdx = numInputs + outputIdx;
+            AffineMap indexingMap = generic.getIndexingMap(operandIdx);
+            SmallVector<Value> indices =
+                d2m::utils::buildGridIndices(rewriter, loc, indexingMap);
+            Value genericOperand = generic->getOperand(operandIdx);
+            Value result = blockArgs[numInputs + outputIdx];
+            Value storeResult =
+                rewriter
+                    .create<d2m::RemoteStoreOp>(loc, genericOperand.getType(),
+                                                genericOperand, indices, result)
+                    .getResult();
+            storeResults.push_back(storeResult);
+          }
+
           // In pure tensor semantics, explicitly yield the output shard.
-          rewriter.create<d2m::YieldOp>(loc, blockArgs.take_back(numOutputs));
+          rewriter.create<d2m::YieldOp>(loc, storeResults);
 
         } else if constexpr (std::is_same_v<d2m::TileMatmulOp, TileOp>) {
 
@@ -787,7 +1295,24 @@ private:
                 bbBuilder.create<mlir::linalg::YieldOp>(bbLoc, yield);
               });
 
-          rewriter.create<d2m::YieldOp>(loc, linalgGeneric->getResults());
+          // Insert remote_store operations for each output before yield
+          SmallVector<Value> storeResults;
+          for (size_t outputIdx = 0; outputIdx < numOutputs; ++outputIdx) {
+            size_t operandIdx = numInputs + outputIdx;
+            AffineMap indexingMap = generic.getIndexingMap(operandIdx);
+            SmallVector<Value> indices =
+                d2m::utils::buildGridIndices(rewriter, loc, indexingMap);
+            Value genericOperand = generic->getOperand(operandIdx);
+            Value result = linalgGeneric->getResult(outputIdx);
+            Value storeResult =
+                rewriter
+                    .create<d2m::RemoteStoreOp>(loc, genericOperand.getType(),
+                                                genericOperand, indices, result)
+                    .getResult();
+            storeResults.push_back(storeResult);
+          }
+
+          rewriter.create<d2m::YieldOp>(loc, storeResults);
         }
       }
     }
@@ -802,29 +1327,105 @@ private:
   static void checkPreconditions(ConcreteOp op) {
     assert((!op.getTransposeA() && !op.getTransposeB()) &&
            "TODO(#2591) expected no transpose attributes");
+
+    auto aType = mlir::cast<RankedTensorType>(op.getA().getType());
+    auto bType = mlir::cast<RankedTensorType>(op.getB().getType());
+    int64_t aRank = aType.getRank();
+    int64_t bRank = bType.getRank();
+
+    assert(aRank >= 2 && bRank >= 2 && "matmul operands must have rank >= 2");
+    assert(aRank == bRank &&
+           "matmul operands must have same rank for batched operations");
   }
 
+  /// Creates affine maps for matmul operation.
+  ///
+  /// For 2D matmuls:
+  ///   LHS: (M, K), RHS: (K, N), OUT: (M, N)
+  ///   Iteration space: (M, N, K) where K is the contraction dimension
+  ///
+  /// For ND matmuls (N > 2):
+  ///   LHS: (batch..., M, K), RHS: (batch..., K, N), OUT: (batch..., M, N)
+  ///   Iteration space: (batch..., M, N, K)
+  ///   - Batch dimensions are identity-mapped across all operands
+  ///   - Last two logical dimensions follow standard matmul pattern
+  ///
+  /// \param builder OpBuilder for creating affine expressions
+  /// \param arity Number of operands (must be 3: LHS, RHS, OUT)
+  /// \param rank Physical rank of the matmul operation (logical tensor rank)
+  /// \return Vector of affine maps for [LHS, RHS, OUT]
   static SmallVector<mlir::AffineMap>
   getAffineMapsArray(mlir::OpBuilder &builder, std::size_t arity,
                      std::size_t rank) {
     assert(arity == 3 && "expected 3 operands");
-    // TODO(#2592) handle higher ranks, if needed in this pass.
-    assert(rank == 2 && "expected a rank 2 operation");
+    assert(rank >= 2 && "matmul operation must have rank >= 2");
     mlir::MLIRContext *ctx = builder.getContext();
 
-    return SmallVector<mlir::AffineMap>{makeAffineMap(ctx, {0, 2}),
-                                        makeAffineMap(ctx, {2, 1}),
-                                        makeAffineMap(ctx, {0, 1})};
+    // For higher ranks: batch dims are identity, last 2 dims follow matmul
+    // pattern Matmul semantics: [...batch..., M, K] x [...batch..., K, N] ->
+    // [...batch..., M, N]
+    SmallVector<mlir::AffineExpr> lhsExprs, rhsExprs, outExprs;
+
+    // Iteration space has rank+1 dimensions: (batch..., M, N, K)
+    // where batch dimensions are [0, rank-2), M is rank-2, N is rank-1, K is
+    // rank
+
+    // Batch dimensions: identity mapping for all three operands
+    for (unsigned i = 0; i < rank - 2; ++i) {
+      lhsExprs.push_back(builder.getAffineDimExpr(i));
+      rhsExprs.push_back(builder.getAffineDimExpr(i));
+      outExprs.push_back(builder.getAffineDimExpr(i));
+    }
+
+    // LHS last two dimensions: [..., M, K]
+    lhsExprs.push_back(builder.getAffineDimExpr(rank - 2)); // M (rows)
+    lhsExprs.push_back(builder.getAffineDimExpr(rank));     // K (contraction)
+
+    // RHS last two dimensions: [..., K, N]
+    rhsExprs.push_back(builder.getAffineDimExpr(rank));     // K (contraction)
+    rhsExprs.push_back(builder.getAffineDimExpr(rank - 1)); // N (columns)
+
+    // OUT last two dimensions: [..., M, N]
+    outExprs.push_back(builder.getAffineDimExpr(rank - 2)); // M (rows)
+    outExprs.push_back(builder.getAffineDimExpr(rank - 1)); // N (columns)
+
+    // Return affine maps with rank+1 total dimensions (batch + M + N + K)
+    return SmallVector<mlir::AffineMap>{
+        AffineMap::get(rank + 1, 0, lhsExprs, ctx),
+        AffineMap::get(rank + 1, 0, rhsExprs, ctx),
+        AffineMap::get(rank + 1, 0, outExprs, ctx)};
   }
 
+  /// Creates iterator type attributes for matmul operation.
+  ///
+  /// The iteration space for an N-dimensional matmul has N+1 dimensions:
+  ///   - Batch dimensions [0, N-2): parallel
+  ///   - M dimension (N-2): parallel (result rows)
+  ///   - N dimension (N-1): parallel (result columns)
+  ///   - K dimension (N): reduction (contraction)
+  ///
+  /// \param builder OpBuilder for creating attributes
+  /// \param rank Physical rank of the matmul operation (logical tensor rank)
+  /// \return Vector of iterator type attributes
   static SmallVector<mlir::Attribute>
   getIteratorTypesArray(mlir::OpBuilder &builder, std::size_t rank) {
-    assert(rank == 2 && "expected a rank 2 operation");
+    assert(rank >= 2 && "matmul operation must have rank >= 2");
     auto parallel = ttcore::IteratorTypeAttr::get(
         builder.getContext(), ttcore::IteratorType::Parallel);
     auto reduction = ttcore::IteratorTypeAttr::get(
         builder.getContext(), ttcore::IteratorType::Reduction);
-    return SmallVector<mlir::Attribute>{parallel, parallel, reduction};
+
+    SmallVector<mlir::Attribute> result;
+
+    // All batch dimensions and result dimensions (M, N) are parallel
+    for (unsigned i = 0; i < rank; ++i) {
+      result.push_back(parallel);
+    }
+
+    // K (contraction dimension) is reduction
+    result.push_back(reduction);
+
+    return result;
   }
 
   static mlir::AffineMap makeAffineMap(mlir::MLIRContext *ctx,
@@ -849,10 +1450,11 @@ public:
   D2MPermuteRewriter(const TypeConverter &typeConverter, mlir::MLIRContext *ctx,
                      ttcore::MemorySpace defaultInputMemSpace,
                      ttcore::MemorySpace defaultOutputMemSpace, bool ttnnMode,
-                     bool collapseTensors)
-      : OpConversionPattern<ConcreteOp>(typeConverter, ctx),
+                     bool /*collapseTensors*/, bool enableMulticastInference)
+      : OpConversionPattern<ConcreteOp>(typeConverter, ctx, /*benefit=*/2),
         D2MNamedRewriterCommon(defaultInputMemSpace, defaultOutputMemSpace,
-                               ttnnMode, collapseTensors) {}
+                               ttnnMode, /*collapseTensors*/ false,
+                               enableMulticastInference) {}
 
   LogicalResult
   matchAndRewrite(ttir::PermuteOp op, typename ConcreteOp::Adaptor adaptor,
@@ -860,11 +1462,26 @@ public:
     auto permutation = op.getPermutation();
 
     const int64_t permuteSize = static_cast<int64_t>(permutation.size());
-    // Transpose pattern on inner dims.
-    if (permuteSize == 2 || permutation[permuteSize - 2] == permuteSize - 1 ||
-        permutation[permuteSize - 1] == permuteSize - 2) {
+    assert(permuteSize >= 2 && "Permute size must be >= 2");
+    // Check if this is a pure inner permute (only last two dims swapped,
+    // all outer dims are identity).
+    const bool innerDimsSwapped =
+        (permutation[permuteSize - 2] == permuteSize - 1 &&
+         permutation[permuteSize - 1] == permuteSize - 2);
+    bool outerDimsIdentity = true;
+    for (int64_t i = 0; i < permuteSize - 2; ++i) {
+      if (permutation[i] != i) {
+        outerDimsIdentity = false;
+        break;
+      }
+    }
+    const bool isInnerPermute = innerDimsSwapped && outerDimsIdentity;
+    if (isInnerPermute) {
       return permuteInnerDims(op, adaptor, rewriter);
     }
+    assert(!(innerDimsSwapped && !outerDimsIdentity) &&
+           "Complex permutes (both inner and outer permutations) are not "
+           "supported.");
     // Unhandled conversion case.
     return failure();
   }
@@ -874,22 +1491,20 @@ public:
   permuteInnerDims(ttir::PermuteOp op, typename ConcreteOp::Adaptor adaptor,
                    mlir::ConversionPatternRewriter &rewriter) const {
     auto permutation = op.getPermutation();
-    assert(permutation.size() == 2 && permutation[0] == 1 &&
-           permutation[1] == 0 && "Only 2D transpose supported");
-
     mlir::MLIRContext *ctx = rewriter.getContext();
     mlir::Location loc = op->getLoc();
 
-    auto [origInputs, origOutputs] =
-        splitDpsSignature(adaptor, op.getDpsInits().size());
+    auto origInputs = adaptor.getOperands();
+    auto origOutputs =
+        createDpsOutputs(loc, rewriter, {op.getResult().getType()});
 
     auto [inputs, outputs] =
         toLayoutOperandsAndResults(rewriter, {origInputs, origOutputs},
                                    /*tiled*/ true);
 
-    auto inputTensorType =
+    const auto inputTensorType =
         mlir::cast<mlir::RankedTensorType>(inputs[0].getType());
-    auto inputShape = inputTensorType.getShape();
+    const ArrayRef<int64_t> inputShape = inputTensorType.getShape();
     const unsigned deviceRank = static_cast<unsigned>(inputShape.size());
     auto inputLayout =
         mlir::cast<ttcore::MetalLayoutAttr>(inputTensorType.getEncoding());
@@ -900,40 +1515,67 @@ public:
         inputLayout.getLogicalShape(), inputLayout.getDimAlignments());
 
     // Create the result layout by composing with input layout.
-    AffineMap composedMap = permuted.transposeMap.compose(
-        inputLayout.getIndexAffineMapOrIdentity(deviceRank));
-
     auto resultLayout = ttcore::MetalLayoutAttr::get(
-        ctx, permuted.logicalShape, permuted.dimAlignments,
-        inputLayout.getCollapsedIntervals(), inputLayout.getOobVal(),
+        ctx, permuted.logicalShape, inputLayout.getOobVal(),
         inputLayout.getMemorySpace(), inputLayout.getMemoryLayout(),
-        composedMap);
+        inputLayout.getCollapsedIntervals(), permuted.dimAlignments,
+        permuted.transposeMap);
 
     auto viewType = mlir::RankedTensorType::get(
         permuted.physicalShape, inputTensorType.getElementType(), resultLayout);
 
-    // For inner permute, we need as streamLayout to do reblocking.
+    // For inner permute, we need a streamLayout to do reblocking.
     auto storage = rewriter.create<d2m::EmptyOp>(
         loc, permuted.physicalShape, inputTensorType.getElementType(),
         resultLayout);
     auto stream =
         rewriter.create<d2m::StreamLayoutOp>(loc, viewType, inputs[0], storage);
     inputs[0] = stream.getResult();
-
+    unsigned logicalRank = deviceRank / 2;
     // For inner permute, we alse need a GenericOp to transpose each individual
     // tile.
+
+    // Capture values explicitly to avoid C++20 structured binding capture issue
+    Value inputOperand = inputs[0];
+    Value outputOperand = outputs[0];
+
     auto generic = rewriter.create<d2m::GenericOp>(
         loc, inputs, outputs,
-        [&](OpBuilder &builder, Location bodyLoc, ValueRange blockArgs) {
+        [&, inputOperand, outputOperand](OpBuilder &builder, Location bodyLoc,
+                                         ValueRange blockArgs) {
           assert(blockArgs.size() == 2);
-          auto identityMap = builder.getMultiDimIdentityMap(2);
+          auto identityMap = builder.getMultiDimIdentityMap(logicalRank);
           SmallVector<mlir::utils::IteratorType> linalgIteratorTypes(
-              2, mlir::utils::IteratorType::parallel);
+              logicalRank, mlir::utils::IteratorType::parallel);
 
-          auto input =
-              builder.create<d2m::WaitOp>(bodyLoc, blockArgs[0]).getResult();
-          auto output =
-              builder.create<d2m::ReserveOp>(bodyLoc, blockArgs[1]).getResult();
+          // Get CB types and shard shapes
+          auto cbInputType = mlir::cast<d2m::CBType>(blockArgs[0].getType());
+          auto cbOutputType = mlir::cast<d2m::CBType>(blockArgs[1].getType());
+          auto inputShardType = cbInputType.getUnderlying();
+          auto outputShardType = cbOutputType.getUnderlying();
+
+          // Create remote_load for input
+          AffineMap inputIndexingMap = identityMap;
+          SmallVector<Value> inputIndices =
+              d2m::utils::buildGridIndices(builder, bodyLoc, inputIndexingMap);
+          // Create a buffer for the load result
+          auto inputTensorType = mlir::cast<RankedTensorType>(inputShardType);
+          auto inputBufferOp = builder.create<tensor::EmptyOp>(
+              bodyLoc, inputTensorType.getShape(),
+              inputTensorType.getElementType());
+          Value inputBuffer = inputBufferOp.getResult();
+          Value input = builder
+                            .create<d2m::RemoteLoadOp>(
+                                bodyLoc, inputShardType, inputBuffer,
+                                inputOperand, inputIndices)
+                            .getResult();
+
+          // Create tensor.empty for output
+          auto outputTensorType = mlir::cast<RankedTensorType>(outputShardType);
+          auto emptyOp = builder.create<tensor::EmptyOp>(
+              bodyLoc, outputTensorType.getShape(),
+              outputTensorType.getElementType());
+          Value output = emptyOp.getResult();
 
           auto linalgGeneric = builder.create<mlir::linalg::GenericOp>(
               bodyLoc, output.getType(), input, output,
@@ -947,7 +1589,18 @@ public:
                 bbBuilder.create<mlir::linalg::YieldOp>(bbLoc, yield);
               });
 
-          builder.create<d2m::YieldOp>(bodyLoc, linalgGeneric->getResults());
+          // Insert remote_store for output before yield
+          AffineMap outputIndexingMap = identityMap;
+          SmallVector<Value> outputIndices =
+              d2m::utils::buildGridIndices(builder, bodyLoc, outputIndexingMap);
+          Value result = linalgGeneric->getResult(0);
+          Value storeResult = builder
+                                  .create<d2m::RemoteStoreOp>(
+                                      bodyLoc, outputOperand.getType(),
+                                      outputOperand, outputIndices, result)
+                                  .getResult();
+
+          builder.create<d2m::YieldOp>(bodyLoc, storeResult);
         });
 
     rewriter.replaceOp(op, unLayoutResult(rewriter, generic->getResult(0),
@@ -1008,20 +1661,99 @@ private:
 };
 } // namespace
 
-// Simple conversion for ttir.to_layout -> d2m.to_layout.
-class D2MToLayoutOpRewriter : public OpConversionPattern<ttir::ToLayoutOp> {
-  using OpConversionPattern<ttir::ToLayoutOp>::OpConversionPattern;
+// Conversion for ttir.to_layout -> d2m.to_layout.
+class D2MToLayoutOpRewriter : public D2MNamedRewriterCommon,
+                              public OpConversionPattern<ttir::ToLayoutOp> {
+public:
+  D2MToLayoutOpRewriter(const TypeConverter &typeConverter,
+                        MLIRContext *context, bool ttnnMode)
+      // default values for memory spaces, collapseTensors,
+      // enableMulticastInference. Only ttnnMode is used.
+      : D2MNamedRewriterCommon(ttcore::MemorySpace::DeviceDRAM,
+                               ttcore::MemorySpace::DeviceDRAM, ttnnMode, false,
+                               false),
+        OpConversionPattern<ttir::ToLayoutOp>(typeConverter, context) {}
+
+  using D2MNamedRewriterCommon::getMetalTensorFromTTNNTensor;
+
+private:
+  LogicalResult
+  rewriteIfTTNNModeEnabled(ttir::ToLayoutOp op, OpAdaptor adaptor,
+                           ConversionPatternRewriter &rewriter) const {
+    /* Lowers ttir.to_layout with TTNN tensor operands when ttnnMode is enabled,
+       to d2m.to_layout with Metal tensor operands. This is done by
+       auto-inserting casts to/from tensors with MetalLayoutAttr, which
+       downstream passes support. The conversion flow is:
+       1. Cast TTNN input to Metal layout
+       2. Create d2m.empty with TTNN output layout
+       3. Cast the d2m.empty from TTNN to Metal layout
+       4. Create d2m.to_layout with Metal input cast and d2m.empty cast
+       5. Cast result back to TTNN layout
+    */
+    auto outType = mlir::cast<RankedTensorType>(op.getOutput().getType());
+
+    bool outputIsTTNN =
+        mlir::isa_and_nonnull<ttnn::TTNNLayoutAttr>(outType.getEncoding());
+    TT_assertv(
+        outputIsTTNN,
+        "expected output type to have TTNN layout when ttnnMode is enabled");
+
+    // TTNN output handling.
+    // Convert input to Metal layout if needed.
+    Value metalInput = adaptor.getInput();
+    auto inputType = mlir::cast<RankedTensorType>(adaptor.getInput().getType());
+    if (mlir::isa_and_nonnull<ttnn::TTNNLayoutAttr>(inputType.getEncoding())) {
+      auto inputMetalType =
+          getMetalTensorFromTTNNTensor(rewriter, adaptor.getInput());
+      metalInput = rewriter
+                       .create<ttir::TTNNMetalLayoutCastOp>(
+                           op.getLoc(), inputMetalType, adaptor.getInput())
+                       .getResult();
+    }
+
+    auto outputMetalType =
+        getMetalTensorFromTTNNTensor(rewriter, op.getOutput());
+
+    // Create d2m.empty for TTNN layout.
+    Value metalEmpty = rewriter.create<d2m::EmptyOp>(
+        op.getLoc(), outType.getShape(), outType.getElementType(),
+        outType.getEncoding());
+
+    // Cast TTNN empty to Metal layout.
+    auto metalCast = rewriter.create<ttir::TTNNMetalLayoutCastOp>(
+        op.getLoc(), outputMetalType, metalEmpty);
+
+    // Create d2m.to_layout with Metal types.
+    auto metalToLayout =
+        rewriter.create<d2m::ToLayoutOp>(op.getLoc(), metalInput, metalCast);
+
+    // Cast back to TTNN.
+    auto ttnnResult = rewriter.create<ttir::TTNNMetalLayoutCastOp>(
+        op.getLoc(), outType, metalToLayout.getResult(0));
+
+    rewriter.replaceOp(op, ttnnResult.getResult());
+    return success();
+  }
+
+public:
   LogicalResult
   matchAndRewrite(ttir::ToLayoutOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto outType = mlir::cast<RankedTensorType>(op.getOutput().getType());
-    Value empty = rewriter.create<d2m::EmptyOp>(op.getLoc(), outType.getShape(),
-                                                outType.getElementType(),
-                                                outType.getEncoding());
-    auto newOp = rewriter.create<d2m::ToLayoutOp>(
-        op.getLoc(), adaptor.getInput(), empty, nullptr);
-    rewriter.replaceOp(op, newOp.getResult(0));
-    return success();
+
+    if (!ttnnMode) {
+      // When ttnnMode is disabled, we can simply convert ttir.to_layout
+      // directly to d2m.to_layout.
+      Value empty = rewriter.create<d2m::EmptyOp>(
+          op.getLoc(), outType.getShape(), outType.getElementType(),
+          outType.getEncoding());
+      auto newOp = rewriter.create<d2m::ToLayoutOp>(op.getLoc(),
+                                                    adaptor.getInput(), empty);
+      rewriter.replaceOp(op, newOp.getResult(0));
+      return success();
+    }
+
+    return rewriteIfTTNNModeEnabled(op, adaptor, rewriter);
   }
 };
 
@@ -1034,6 +1766,23 @@ class D2MEmptyOpRewriter : public OpConversionPattern<ttir::EmptyOp> {
                   ConversionPatternRewriter &rewriter) const override {
     auto resultType = op.getResult().getType();
     auto tensorType = cast<RankedTensorType>(resultType);
+    bool outputIsTTNN =
+        mlir::isa_and_nonnull<ttnn::TTNNLayoutAttr>(resultType.getEncoding());
+
+    if (outputIsTTNN) {
+      // If a user of a ttir.empty is a ttir.to_layout, erase the ttir.empty
+      // instead of converting to d2m.empty. The D2MToLayoutOpRewriter creates a
+      // d2m.empty with the d2m.to_layout as a user, so this empty op is not
+      // needed.
+      for (Operation *user : op->getUsers()) {
+        if (auto toLayoutOp = dyn_cast<ttir::ToLayoutOp>(user)) {
+          if (toLayoutOp.getOutput() == op.getResult()) {
+            rewriter.eraseOp(op);
+            return success();
+          }
+        }
+      }
+    }
 
     // Create d2m.empty with same shape and element type.
     auto d2mEmpty = rewriter.create<d2m::EmptyOp>(
@@ -1070,6 +1819,252 @@ class D2MMeshShardOpRewriter : public OpConversionPattern<ttir::MeshShardOp> {
   }
 };
 
+struct TensorManipulationInfo {
+  AffineMap map;
+  bool canBeTilized;
+};
+
+namespace {
+template <typename TensorManipulationOp,
+          TensorManipulationInfo (*LogicalInfoFn)(TensorManipulationOp)>
+class D2MTensorManipulationOpRewriter
+    : public OpConversionPattern<TensorManipulationOp>,
+      D2MNamedRewriterCommon {
+public:
+  D2MTensorManipulationOpRewriter(const TypeConverter &typeConverter,
+                                  mlir::MLIRContext *ctx,
+                                  ttcore::MemorySpace defaultInputMemSpace,
+                                  ttcore::MemorySpace defaultOutputMemSpace,
+                                  bool ttnnMode, bool /*collapseTensors*/,
+                                  bool enableMulticastInference)
+      : OpConversionPattern<TensorManipulationOp>(typeConverter, ctx),
+        D2MNamedRewriterCommon(defaultInputMemSpace, defaultOutputMemSpace,
+                               ttnnMode, /*collapse*/ false,
+                               enableMulticastInference) {}
+
+  LogicalResult
+  matchAndRewrite(TensorManipulationOp op,
+                  typename TensorManipulationOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    TensorManipulationInfo info = LogicalInfoFn(op);
+    AffineMap deviceMap =
+        projectLogicalMapToUnitDeviceSpace(rewriter, info.map);
+
+    auto origInputs = adaptor.getOperands();
+    auto origOutputs =
+        createDpsOutputs(op.getLoc(), rewriter, {op.getResult().getType()});
+
+    auto [inputs, outputs] =
+        toLayoutOperandsAndResults(rewriter, {origInputs, origOutputs},
+                                   /*tiled*/ info.canBeTilized);
+    assert(outputs.size() == 1);
+
+    auto outTy = mlir::cast<RankedTensorType>(outputs[0].getType());
+    auto layout = mlir::cast<ttcore::MetalLayoutAttr>(outTy.getEncoding());
+    auto newLayout = ttcore::MetalLayoutAttr::get(
+        layout.getContext(), layout.getLogicalShape(), layout.getOobVal(),
+        layout.getMemorySpace(), layout.getMemoryLayout(),
+        layout.getCollapsedIntervals(), layout.getDimAlignments(), deviceMap);
+    auto newOutTy = RankedTensorType::get(outTy.getShape(),
+                                          outTy.getElementType(), newLayout);
+
+    auto storage =
+        rewriter.create<d2m::EmptyOp>(op.getLoc(), outputs[0].getType());
+    auto view = rewriter.create<d2m::StreamLayoutOp>(
+        op.getLoc(), newOutTy, inputs[0], storage.getResult());
+
+    rewriter.replaceOp(op, unLayoutResult(rewriter, view->getResult(0),
+                                          op->getResult(0).getType()));
+
+    return success();
+  }
+
+  static AffineMap projectLogicalMapToUnitDeviceSpace(Builder &builder,
+                                                      AffineMap logicalMap) {
+    unsigned outputLogicalRank = logicalMap.getNumDims();
+    unsigned inputLogicalRank = logicalMap.getNumResults();
+    unsigned outputDeviceRank = outputLogicalRank * 2;
+
+    // Shift the logical map's dim references to shard dimensions.
+    // Logical dims d0, d1, d2... become device shard dims
+    // d(outputLogicalRank), d(outputLogicalRank+1), d(outputLogicalRank+2)...
+    SmallVector<AffineExpr> shardExprs;
+    for (auto expr : logicalMap.getResults()) {
+      shardExprs.push_back(
+          expr.shiftDims(outputLogicalRank, outputLogicalRank));
+    }
+
+    SmallVector<AffineExpr> deviceExprs;
+
+    // Grid coordinate mapping (first inputLogicalRank results).
+    for (unsigned i = 0; i < inputLogicalRank; ++i) {
+      if (inputLogicalRank == outputLogicalRank) {
+        // Same rank: identity mapping for grid (matches original behavior)
+        deviceExprs.push_back(builder.getAffineDimExpr(i));
+      } else if (inputLogicalRank < outputLogicalRank) {
+        // Expanding (e.g., 2D -> 3D): map input grid dims to output's last
+        // inputLogicalRank grid dims.
+        unsigned outputGridIdx = outputLogicalRank - inputLogicalRank + i;
+        deviceExprs.push_back(builder.getAffineDimExpr(outputGridIdx));
+      } else {
+        // Contracting (e.g., 3D -> 2D): map last outputLogicalRank input grid
+        // dims to output grid, pad the rest with 0.
+        if (i < inputLogicalRank - outputLogicalRank) {
+          deviceExprs.push_back(builder.getAffineConstantExpr(0));
+        } else {
+          unsigned outputGridIdx = i - (inputLogicalRank - outputLogicalRank);
+          deviceExprs.push_back(builder.getAffineDimExpr(outputGridIdx));
+        }
+      }
+    }
+
+    for (auto expr : shardExprs) {
+      deviceExprs.push_back(expr);
+    }
+
+    return AffineMap::get(outputDeviceRank, 0, deviceExprs,
+                          builder.getContext());
+  }
+};
+} // namespace
+
+static TensorManipulationInfo rearrangeLogicalInfo(ttir::RearrangeOp op) {
+  mlir::FailureOr<AffineMap> maybeMap = op.getInvPatternMap();
+  assert(succeeded(maybeMap));
+  AffineMap invMap = *maybeMap;
+  bool canBeTilized = false;
+  unsigned inputRank = invMap.getNumResults();
+  unsigned outputRank = invMap.getNumDims();
+  if (inputRank >= 2 && outputRank >= 2) {
+    AffineExpr expectedInner2 =
+        getAffineDimExpr(outputRank - 2, op.getContext());
+    AffineExpr expectedInner1 =
+        getAffineDimExpr(outputRank - 1, op.getContext());
+    canBeTilized = invMap.getResult(inputRank - 2) == expectedInner2 &&
+                   invMap.getResult(inputRank - 1) == expectedInner1;
+  }
+  return {invMap, canBeTilized};
+}
+
+static TensorManipulationInfo sliceLogicalInfo(ttir::SliceStaticOp op) {
+  MLIRContext *ctx = op.getContext();
+  SmallVector<int32_t> begins =
+      extractFromIntegerArrayAttr<int32_t>(op.getBegins());
+  SmallVector<int32_t> ends =
+      extractFromIntegerArrayAttr<int32_t>(op.getEnds());
+  SmallVector<int32_t> step =
+      extractFromIntegerArrayAttr<int32_t>(op.getStep());
+  assert(begins.size() == ends.size());
+  assert(begins.size() == step.size());
+  assert(begins.size() ==
+         static_cast<size_t>(op.getInput().getType().getRank()));
+  assert(begins.size() ==
+         static_cast<size_t>(op.getResult().getType().getRank()));
+
+  SmallVector<AffineExpr> exprs;
+  for (size_t d = 0; d < begins.size(); d++) {
+    exprs.push_back(getAffineDimExpr(d, ctx) * step[d] + begins[d]);
+  }
+  AffineMap map = AffineMap::get(exprs.size(), 0, exprs, ctx);
+  bool canBeTilized = false;
+  size_t rank = begins.size();
+  if (rank >= 2) {
+    ArrayRef<int64_t> inputShape = op.getInput().getType().getShape();
+    canBeTilized =
+        begins[rank - 2] == 0 &&
+        ends[rank - 2] == static_cast<int32_t>(inputShape[rank - 2]) &&
+        step[rank - 2] == 1 && begins[rank - 1] == 0 &&
+        ends[rank - 1] == static_cast<int32_t>(inputShape[rank - 1]) &&
+        step[rank - 1] == 1;
+  }
+  return {map, canBeTilized};
+}
+
+static TensorManipulationInfo permuteLogicalInfo(ttir::PermuteOp op) {
+  auto *ctx = op.getContext();
+  ArrayRef<int64_t> permutation = op.getPermutation();
+  unsigned logicalRank = permutation.size();
+  assert(logicalRank >= 2 && "Permute must have at least 2 dimensions");
+  // Verify last dimension is not identity for outer permute handling.
+  const bool noInnerPermute =
+      !(permutation[logicalRank - 2] == static_cast<int64_t>(logicalRank - 1) &&
+        permutation[logicalRank - 1] == static_cast<int64_t>(logicalRank - 2));
+  assert(noInnerPermute && "Complex permutes (both inner and outer "
+                           "permutations) are not supported.");
+  // Check if innermost two dimensions are identity-mapped (preserved).
+  bool canBeTilized =
+      permutation[logicalRank - 2] == static_cast<int64_t>(logicalRank - 2) &&
+      permutation[logicalRank - 1] == static_cast<int64_t>(logicalRank - 1);
+  SmallVector<AffineExpr> results(logicalRank);
+  for (auto [dstIdx, srcIdx] : llvm::enumerate(permutation)) {
+    results[dstIdx] = mlir::getAffineDimExpr(srcIdx, ctx);
+  }
+  AffineMap map = AffineMap::get(logicalRank, /*numSymbols=*/0, results, ctx);
+  return {map, canBeTilized};
+}
+
+// Compute logical map for ReshapeOp: linearize output coords, delinearize to
+// input coords. This handles rank changes (e.g., 2D -> 3D).
+// Returns a map from output logical coords to input logical coords.
+static TensorManipulationInfo reshapeLogicalInfo(ttir::ReshapeOp op) {
+  auto inputTensorType = mlir::cast<RankedTensorType>(op.getInput().getType());
+  auto outputTensorType =
+      mlir::cast<RankedTensorType>(op.getResult().getType());
+
+  ArrayRef<int64_t> inputShape = inputTensorType.getShape();
+  ArrayRef<int64_t> outputShape = outputTensorType.getShape();
+
+  int32_t inputLogicalRank = static_cast<int32_t>(inputShape.size());
+  int32_t outputLogicalRank = static_cast<int32_t>(outputShape.size());
+
+  bool canBeTilized = false;
+  if (inputLogicalRank >= 2 && outputLogicalRank >= 2) {
+    canBeTilized =
+        inputShape[inputLogicalRank - 2] ==
+            outputShape[outputLogicalRank - 2] &&
+        inputShape[inputLogicalRank - 1] == outputShape[outputLogicalRank - 1];
+  }
+
+  MLIRContext *ctx = op.getContext();
+  Builder builder(ctx);
+
+  SmallVector<int64_t> outputStrides;
+  int64_t stride = 1;
+  for (int64_t i = outputShape.size() - 1; i >= 0; --i) {
+    outputStrides.insert(outputStrides.begin(), stride);
+    stride *= outputShape[i];
+  }
+
+  SmallVector<int64_t> inputStrides;
+  stride = 1;
+  for (int64_t i = inputShape.size() - 1; i >= 0; --i) {
+    inputStrides.insert(inputStrides.begin(), stride);
+    stride *= inputShape[i];
+  }
+
+  AffineExpr linearIdx = builder.getAffineConstantExpr(0);
+  for (int32_t i = 0; i < outputLogicalRank; ++i) {
+    AffineExpr dim = builder.getAffineDimExpr(i);
+    AffineExpr strideExpr = builder.getAffineConstantExpr(outputStrides[i]);
+    linearIdx = linearIdx + dim * strideExpr;
+  }
+
+  SmallVector<AffineExpr> reshapeExprs;
+  AffineExpr remainingIdx = linearIdx;
+  for (int32_t i = 0; i < inputLogicalRank; ++i) {
+    if (i == inputLogicalRank - 1) {
+      reshapeExprs.push_back(remainingIdx);
+    } else {
+      AffineExpr strideExpr = builder.getAffineConstantExpr(inputStrides[i]);
+      reshapeExprs.push_back(remainingIdx.floorDiv(strideExpr));
+      remainingIdx = remainingIdx % strideExpr;
+    }
+  }
+
+  AffineMap map = AffineMap::get(outputLogicalRank, 0, reshapeExprs, ctx);
+  return {map, canBeTilized};
+}
+
 } // namespace mlir::tt
 
 namespace mlir::tt {
@@ -1077,55 +2072,74 @@ void populateTTIRToD2MPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
                                TypeConverter &typeConverter,
                                ttcore::MemorySpace defaultInputMemSpace,
                                ttcore::MemorySpace defaultOutputMemSpace,
-                               bool ttnnMode, bool collapseTensors) {
+                               bool ttnnMode, bool collapseTensors,
+                               bool enableMulticastInference) {
   // clang-format off
   patterns.add<
     // Elementwise.
-    D2MNamedElementwiseRewriter<ttir::AbsOp,        d2m::TileAbsOp>,
-    D2MNamedElementwiseRewriter<ttir::AddOp,        d2m::TileAddOp>,
-    D2MNamedElementwiseRewriter<ttir::BitwiseNotOp, d2m::TileBitwiseNotOp>,
-    D2MNamedElementwiseRewriter<ttir::CeilOp,       d2m::TileCeilOp>,
-    D2MNamedElementwiseRewriter<ttir::CosOp,        d2m::TileCosOp>,
-    D2MNamedElementwiseRewriter<ttir::DivOp,        d2m::TileDivOp>,
-    D2MNamedElementwiseRewriter<ttir::ExpOp,        d2m::TileExpOp>,
-    D2MNamedElementwiseRewriter<ttir::FloorOp,      d2m::TileFloorOp>,
-    D2MNamedElementwiseRewriter<ttir::GeluOp,       d2m::TileGeluOp>,
-    D2MNamedElementwiseRewriter<ttir::LogOp,        d2m::TileLogOp>,
-    D2MNamedElementwiseRewriter<ttir::LogicalNotOp, d2m::TileLogicalNotOp>,
-    D2MNamedElementwiseRewriter<ttir::MultiplyOp,   d2m::TileMulOp>,
-    D2MNamedElementwiseRewriter<ttir::MaximumOp,    d2m::TileMaximumOp>,
-    D2MNamedElementwiseRewriter<ttir::NegOp,        d2m::TileNegativeOp>,
-    D2MNamedElementwiseRewriter<ttir::PowOp,        d2m::TilePowOp>,
-    D2MNamedElementwiseRewriter<ttir::ReciprocalOp, d2m::TileRecipOp>,
-    D2MNamedElementwiseRewriter<ttir::ReluOp,       d2m::TileReluOp>,
-    D2MNamedElementwiseRewriter<ttir::RsqrtOp,      d2m::TileRsqrtOp>,
-    D2MNamedElementwiseRewriter<ttir::SigmoidOp,    d2m::TileSigmoidOp>,
-    D2MNamedElementwiseRewriter<ttir::SiluOp,       d2m::TileSiluOp>,
-    D2MNamedElementwiseRewriter<ttir::SinOp,        d2m::TileSinOp>,
-    D2MNamedElementwiseRewriter<ttir::SqrtOp,       d2m::TileSqrtOp>,
-    D2MNamedElementwiseRewriter<ttir::SubtractOp,   d2m::TileSubOp>,
-    D2MNamedElementwiseRewriter<ttir::TanOp,        d2m::TileTanOp>,
-
+    D2MNamedElementwiseRewriter<ttir::AbsOp,             d2m::TileAbsOp>,
+    D2MNamedElementwiseRewriter<ttir::AddOp,             d2m::TileAddOp>,
+    D2MNamedElementwiseRewriter<ttir::BitwiseAndOp,      d2m::TileBitwiseAndOp>,
+    D2MNamedElementwiseRewriter<ttir::BitwiseNotOp,      d2m::TileBitwiseNotOp>,
+    D2MNamedElementwiseRewriter<ttir::BitwiseOrOp,       d2m::TileBitwiseOrOp>,
+    D2MNamedElementwiseRewriter<ttir::BitwiseXorOp,      d2m::TileBitwiseXorOp>,
+    D2MNamedElementwiseRewriter<ttir::CeilOp,            d2m::TileCeilOp>,
+    D2MNamedElementwiseRewriter<ttir::ClampScalarOp,     d2m::TileClampScalarOp>,
+    D2MNamedElementwiseRewriter<ttir::ClampTensorOp,     d2m::TileMaximumOp>,
+    D2MNamedElementwiseRewriter<ttir::CosOp,             d2m::TileCosOp>,
+    D2MNamedElementwiseRewriter<ttir::DivOp,             d2m::TileDivOp>,
+    D2MNamedElementwiseRewriter<ttir::ErfOp,             d2m::TileErfOp>,
+    D2MNamedElementwiseRewriter<ttir::ErfcOp,            d2m::TileErfcOp>,
+    D2MNamedElementwiseRewriter<ttir::ExpOp,             d2m::TileExpOp>,
+    D2MNamedElementwiseRewriter<ttir::FloorOp,           d2m::TileFloorOp>,
+    D2MNamedElementwiseRewriter<ttir::GeluOp,            d2m::TileGeluOp>,
+    D2MNamedElementwiseRewriter<ttir::HardsigmoidOp,     d2m::TileHardsigmoidOp>,
+    D2MNamedElementwiseRewriter<ttir::LogOp,             d2m::TileLogOp>,
+    D2MNamedElementwiseRewriter<ttir::LogicalAndOp,      d2m::TileMulOp>,
+    D2MNamedElementwiseRewriter<ttir::LogicalNotOp,      d2m::TileLogicalNotOp>,
+    D2MNamedElementwiseRewriter<ttir::LogicalOrOp,       d2m::TileAddOp>,
+    D2MNamedElementwiseRewriter<ttir::LogicalXorOp,      d2m::TileSubOp>,
+    D2MNamedElementwiseRewriter<ttir::MultiplyOp,        d2m::TileMulOp>,
+    D2MNamedElementwiseRewriter<ttir::MaximumOp,         d2m::TileMaximumOp>,
+    D2MNamedElementwiseRewriter<ttir::MinimumOp,         d2m::TileMinimumOp>,
+    D2MNamedElementwiseRewriter<ttir::NegOp,             d2m::TileNegativeOp>,
+    D2MNamedElementwiseRewriter<ttir::PowOp,             d2m::TilePowOp>,
+    D2MNamedElementwiseRewriter<ttir::ReciprocalOp,      d2m::TileRecipOp>,
+    D2MNamedElementwiseRewriter<ttir::ReluOp,            d2m::TileReluOp>,
+    D2MNamedElementwiseRewriter<ttir::RsqrtOp,           d2m::TileRsqrtOp>,
+    D2MNamedElementwiseRewriter<ttir::SigmoidOp,         d2m::TileSigmoidOp>,
+    D2MNamedElementwiseRewriter<ttir::SignOp,            d2m::TileSignOp>,
+    D2MNamedElementwiseRewriter<ttir::SiluOp,            d2m::TileSiluOp>,
+    D2MNamedElementwiseRewriter<ttir::SinOp,             d2m::TileSinOp>,
+    D2MNamedElementwiseRewriter<ttir::SqrtOp,            d2m::TileSqrtOp>,
+    D2MNamedElementwiseRewriter<ttir::SubtractOp,        d2m::TileSubOp>,
+    D2MNamedElementwiseRewriter<ttir::TanOp,             d2m::TileTanOp>,
+    D2MNamedElementwiseRewriter<ttir::TanhOp,            d2m::TileTanhOp>,
+    D2MNamedElementwiseRewriter<ttir::WhereOp,           d2m::TileWhereOp>,
     // Comparison.
-    D2MNamedElementwiseRewriter<ttir::EqualOp,        d2m::TileEqzOp>,
-    D2MNamedElementwiseRewriter<ttir::NotEqualOp,     d2m::TileNezOp>,
-    D2MNamedElementwiseRewriter<ttir::GreaterThanOp,  d2m::TileGtzOp>,
-    D2MNamedElementwiseRewriter<ttir::GreaterEqualOp, d2m::TileGezOp>,
-    D2MNamedElementwiseRewriter<ttir::LessThanOp,     d2m::TileLtzOp>,
-    D2MNamedElementwiseRewriter<ttir::LessEqualOp,    d2m::TileLezOp>,
-
+    D2MNamedElementwiseRewriter<ttir::EqualOp,           d2m::TileEqzOp>,
+    D2MNamedElementwiseRewriter<ttir::NotEqualOp,        d2m::TileNezOp>,
+    D2MNamedElementwiseRewriter<ttir::GreaterThanOp,     d2m::TileGtzOp>,
+    D2MNamedElementwiseRewriter<ttir::GreaterEqualOp,    d2m::TileGezOp>,
+    D2MNamedElementwiseRewriter<ttir::LessThanOp,        d2m::TileLtzOp>,
+    D2MNamedElementwiseRewriter<ttir::LessEqualOp,       d2m::TileLezOp>,
     // Reduction.
-    D2MNamedReductionRewriter<ttir::MaxOp,          d2m::TileReduceMaxOp>,
-    D2MNamedReductionRewriter<ttir::SumOp,          d2m::TileReduceSumOp>,
+    D2MNamedReductionRewriter<ttir::MaxOp,               d2m::TileReduceMaxOp>,
+    D2MNamedReductionRewriter<ttir::SumOp,               d2m::TileReduceSumOp>,
     // Data movement.
-    D2MNamedElementwiseRewriter<ttir::TypecastOp,     d2m::TileTypecastOp>,
-    // Permute (handles tranpose ops, since they're canonicalized into permutes).
-    D2MPermuteRewriter
-  >(typeConverter, ctx, defaultInputMemSpace, defaultOutputMemSpace, ttnnMode, collapseTensors);
+    D2MNamedElementwiseRewriter<ttir::TypecastOp,        d2m::TileTypecastOp>,
+    // Tensor manipulation/View ops.
+    D2MTensorManipulationOpRewriter<ttir::RearrangeOp,   rearrangeLogicalInfo>,
+    D2MTensorManipulationOpRewriter<ttir::ReshapeOp,     reshapeLogicalInfo>,
+    D2MTensorManipulationOpRewriter<ttir::SliceStaticOp, sliceLogicalInfo>,
+    // Permute (handles transpose ops, since they're canonicalized into permutes).
+    D2MPermuteRewriter,
+    D2MTensorManipulationOpRewriter<ttir::PermuteOp, permuteLogicalInfo>
+  >(typeConverter, ctx, defaultInputMemSpace, defaultOutputMemSpace, ttnnMode, collapseTensors, enableMulticastInference);
 
 
   // ToLayout 1:1 conversion.
-  patterns.add<D2MToLayoutOpRewriter>(typeConverter, ctx);
+  patterns.add<D2MToLayoutOpRewriter>(typeConverter, ctx, ttnnMode);
 
   // Creation ops 1:1 conversion.
   patterns.add<D2MEmptyOpRewriter, D2MFullOpRewriter>(typeConverter, ctx);
@@ -1134,7 +2148,7 @@ void populateTTIRToD2MPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
   patterns.add<D2MMeshShardOpRewriter>(typeConverter, ctx);
 
   // Matmul.
-  patterns.add<D2MMatmulRewriter<d2m::TileMatmulOp>>(typeConverter, ctx, defaultInputMemSpace, defaultOutputMemSpace,  ttnnMode, collapseTensors);
+  patterns.add<D2MMatmulRewriter<d2m::TileMatmulOp>>(typeConverter, ctx, defaultInputMemSpace, defaultOutputMemSpace,  ttnnMode, collapseTensors, enableMulticastInference);
 
   // clang-format on
 }
@@ -1155,6 +2169,7 @@ public:
     this->defaultOutputMemSpace = options.defaultOutputMemSpace;
     this->ttnnMode = options.ttnnMode;
     this->collapseTensorsTo2D = options.collapseTensorsTo2D;
+    this->enableMulticastInference = options.enableMulticastInference;
   }
 
   TTIRToD2MPass(const TTIRToD2MPass &rhs) : Base(rhs) {
@@ -1164,6 +2179,7 @@ public:
     this->defaultOutputMemSpace = rhs.defaultOutputMemSpace;
     this->ttnnMode = rhs.ttnnMode;
     this->collapseTensorsTo2D = rhs.collapseTensorsTo2D;
+    this->enableMulticastInference = rhs.enableMulticastInference;
   }
 
   void runOnOperation() override {
@@ -1176,18 +2192,24 @@ public:
     RewritePatternSet patterns(ctx);
     populateTTIRToD2MPatterns(ctx, patterns, typeConverter,
                               defaultInputMemSpace, defaultOutputMemSpace,
-                              ttnnMode, collapseTensorsTo2D);
+                              ttnnMode, collapseTensorsTo2D,
+                              enableMulticastInference);
 
     ConversionTarget target(*ctx);
     target.addIllegalDialect<mlir::tt::ttir::TTIRDialect>();
     target.addLegalDialect<::mlir::BuiltinDialect>();
     target.addLegalDialect<::mlir::func::FuncDialect>();
     target.addLegalDialect<::mlir::linalg::LinalgDialect>();
+    target.addLegalDialect<::mlir::arith::ArithDialect>();
     target.addLegalDialect<mlir::tt::d2m::D2MDialect>();
     target.addLegalDialect<mlir::tt::ttcore::TTCoreDialect>();
 
     // Keep some TTIR ops legal if they don't have D2M equivalents.
     target.addLegalOp<ttir::TTNNMetalLayoutCastOp>();
+
+    // Tensor empty is used within GenericOp regions to create local scratch
+    // buffers for remote_load and remote_store ops.
+    target.addLegalOp<::mlir::tensor::EmptyOp>();
 
     if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
       signalPassFailure();

@@ -45,13 +45,11 @@ def TTCore_DataType : I32EnumAttr<"DataType", "TT DataTypes",
   let symbolToStringFnName = "DataTypeEnumToString";
 }
 
-def TTCore_Grayskull : I32EnumAttrCase<"Grayskull", 0, "grayskull">;
 def TTCore_WormholeB0 : I32EnumAttrCase<"WormholeB0", 1, "wormhole_b0">;
 def TTCore_Blackhole : I32EnumAttrCase<"Blackhole", 2, "blackhole">;
 
 def TTCore_Arch : I32EnumAttr<"Arch", "TT Arch",
                            [
-                            TTCore_Grayskull,
                             TTCore_WormholeB0,
                             TTCore_Blackhole,
                            ]> {
@@ -126,6 +124,8 @@ def TTCore_ReduceType_Max  : I32EnumAttrCase<"Max",  2, "max">;
 def TTCore_ReduceType_Min  : I32EnumAttrCase<"Min",  3, "min">;
 def TTCore_ReduceType_Std  : I32EnumAttrCase<"Std",  4, "std">;
 def TTCore_ReduceType_Var  : I32EnumAttrCase<"Var",  5, "var">;
+def TTCore_ReduceType_Prod  : I32EnumAttrCase<"Prod",  6, "prod">;
+def TTCore_ReduceType_Invalid: I32EnumAttrCase<"Invalid",  7, "invalid">;
 
 def TTCore_ReduceType: I32EnumAttr<"ReduceType", "TT Reduce Type",
                           [
@@ -135,6 +135,8 @@ def TTCore_ReduceType: I32EnumAttr<"ReduceType", "TT Reduce Type",
                            TTCore_ReduceType_Min,
                            TTCore_ReduceType_Std,
                            TTCore_ReduceType_Var,
+                           TTCore_ReduceType_Prod,
+                           TTCore_ReduceType_Invalid,
                           ]> {
   let genSpecializedAttr = 0;
   let cppNamespace = "::mlir::tt::ttcore";

@@ -427,6 +427,43 @@ public:
 };
 } // namespace
 
+// GeluBackwardOp conversion pattern
+namespace {
+class ExperimentalGeluBackwardOpConversionPattern
+    : public TTNNToEmitCBaseOpConversionPattern<
+          mlir::tt::ttnn::GeluBackwardOp> {
+private:
+  std::string getPrefixSearchPattern() const override { return "ttnn.gelu_bw"; }
+  std::string getPrefixSwapPattern() const override {
+    return "ttnn::experimental::gelu_bw";
+  }
+
+public:
+  using TTNNToEmitCBaseOpConversionPattern<
+      mlir::tt::ttnn::GeluBackwardOp>::TTNNToEmitCBaseOpConversionPattern;
+  using Adaptor = mlir::tt::ttnn::GeluBackwardOp::Adaptor;
+
+  LogicalResult
+  matchAndRewrite(mlir::tt::ttnn::GeluBackwardOp srcOp, Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+
+    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::GeluBackwardOp> emitter(
+        srcOp, adaptor, rewriter);
+
+    llvm::SmallVector<mlir::Attribute> args{
+        emitter.emit(srcOp.getLhs()),
+        emitter.emit(srcOp.getRhs()),
+        emitter.emit(srcOp.getApproximate()),
+        emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
+    };
+
+    emitter.replaceOp(*this, args);
+
+    return success();
+  }
+};
+} // namespace
+
 // Eltwise Binary Composite op conversion pattern
 //
 // Currently, it has to insert nullopts for some parameters that are not
@@ -544,11 +581,8 @@ public:
       auto exponent = attr.getValue().convertToFloat();
       exponentAttr = emitter.template emit<float>(exponent);
     } else if (auto attr = mlir::dyn_cast<IntegerAttr>(srcOp.getRhs())) {
-      auto exponent = static_cast<uint32_t>(attr.getValue().getSExtValue());
-      // An explicit cast to uint32_t is required here to avoid ambiguous
-      // function overload resolution during C++ code generation.
-      std::string exponentStr = "uint32_t(" + std::to_string(exponent) + ")";
-      exponentAttr = emitc::OpaqueAttr::get(rewriter.getContext(), exponentStr);
+      auto exponent = static_cast<int32_t>(attr.getValue().getSExtValue());
+      exponentAttr = emitter.template emit<int32_t>(exponent);
     } else {
       return failure();
     }
@@ -627,8 +661,9 @@ public:
         emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
         /*dtype=*/emitter.emit(std::nullopt),
         /*program_config=*/emitter.emit(std::nullopt),
-        emitter.emit(std::nullopt),
         emitter.emit(srcOp.getActivation()),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
     };
 
     emitter.replaceOp(*this, args);
@@ -667,6 +702,8 @@ public:
         /*dtype=*/emitter.emit(std::nullopt),
         /*program_config=*/emitter.emit(std::nullopt),
         emitter.emit(srcOp.getActivation()),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
     };
     // ANCHOR_END: adding_an_op_matmul_ttnn_to_emitc_array_attrs
 
@@ -722,11 +759,12 @@ public:
         emitter.emit(/*count_include_pad=*/srcOp.getCountIncludePad()),
         emitter.emit(/*divisor_override=*/std::nullopt),
         emitter.getMemoryConfig(srcOp.getResult()),
+        /*dram_slice_config=*/emitter.emit(std::nullopt),
         emitter.emit(srcOp.getAppliedShardScheme()),
         emitter.emit(/*compute_kernel_config=*/std::nullopt),
         emitter.emit(/*deallocate_input=*/false),
         emitter.emit(
-            !srcOp.getInPlaceHalo()), // reallocate_halo_output = !in_place_halo
+            /*reallocate_halo_output=*/srcOp.getReallocateHaloOutput()),
     };
 
     emitter.replaceOp(*this, args);
@@ -779,11 +817,16 @@ public:
         emitter.template emit<std::array<uint32_t, 2>>(srcOp.getDilationAttr()),
         emitter.emit(srcOp.getCeilMode()),
         emitter.getMemoryConfig(srcOp.getResult()),
+        /*dram_slice_config=*/emitter.emit(std::nullopt),
         emitter.emit(srcOp.getAppliedShardScheme()),
         emitter.emit(/*deallocate_input=*/false),
         emitter.emit(
-            !srcOp.getInPlaceHalo()), // reallocate_halo_output = !in_place_halo
-        /*return_indices=*/emitter.emit(false)};
+            /*reallocate_halo_output=*/srcOp.getReallocateHaloOutput()),
+        /*return_indices=*/emitter.emit(false),
+        emitter.emit(/*dtype=*/ttcore::DataType::BFloat16),
+        emitter.emit(/*output_layout=*/mlir::tt::ttnn::Layout::RowMajor),
+        /*config_tensors_in_dram=*/emitter.emit(srcOp.getConfigTensorsInDram()),
+    };
 
     emitter.replaceOp(*this, args);
     return success();
@@ -831,11 +874,9 @@ public:
     }
 
     llvm::SmallVector<mlir::Attribute> args{
-        emitter.emit(srcOp.getInput()),
-        emitter.emit(srcOp.getBatchSize()),
+        emitter.emit(srcOp.getInput()), emitter.emit(srcOp.getBatchSize()),
         emitter.emit(srcOp.getInputHeight()),
-        emitter.emit(srcOp.getInputWidth()),
-        emitter.emit(srcOp.getChannels()),
+        emitter.emit(srcOp.getInputWidth()), emitter.emit(srcOp.getChannels()),
         emitter.template emit<std::array<uint32_t, 2>>(
             srcOp.getKernelSizeAttr()),
         emitter.template emit<std::array<uint32_t, 2>>(srcOp.getStrideAttr()),
@@ -845,13 +886,17 @@ public:
         emitter.template emit<std::array<uint32_t, 2>>(srcOp.getDilationAttr()),
         emitter.emit(srcOp.getCeilMode()),
         emitter.getMemoryConfig(srcOp.getResult()),
+        /*dram_slice_config=*/emitter.emit(std::nullopt),
         emitter.emit(srcOp.getAppliedShardScheme()),
         /*deallocate_input=*/emitter.emit(false),
-        /*reallocate_halo_output=*/emitter.emit(!srcOp.getInPlaceHalo()),
+        /*reallocate_halo_output=*/
+        emitter.emit(srcOp.getReallocateHaloOutput()),
         /*return_indices=*/emitter.emit(true),
         emitter.emit(/*dtype=*/ttcore::DataType::BFloat16),
         emitter.emit(/*output_layout=*/mlir::tt::ttnn::Layout::
-                         RowMajor)}; // ROW_MAJOR required for return_indices
+                         RowMajor), // ROW_MAJOR required for return_indices
+                                    /*config_tensors_in_dram=*/
+        emitter.emit(srcOp.getConfigTensorsInDram())};
 
     // MaxPool2dWithIndicesOp returns a std::vector<ttnn::Tensor> containing two
     // elements: [0] = pooled tensor, [1] = corresponding indices. Extract both
@@ -954,7 +999,7 @@ public:
     llvm::SmallVector<mlir::Attribute> args{
         emitter.emit(srcOp.getInput()),
         emitter.emit<int32_t>(srcOp.getScaleFactor()) |
-            emitter.emit<std::array<uint32_t, 2>>(srcOp.getScaleFactor()),
+            emitter.emit<std::array<int, 2>>(srcOp.getScaleFactor()),
         emitter.emit(srcOp.getMode()),
         emitter.emit(srcOp.getMemoryConfig()) |
             emitter.getMemoryConfig(srcOp.getResult()),
@@ -1045,7 +1090,8 @@ public:
         emitter.emit(srcOp.getInput()),
         emitter.emit(srcOp.getDimension()),
         emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
-        emitter.emit(/*compute_kernel_config=*/std::nullopt),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
         emitter.emit(srcOp.getNumericStable()),
     };
 
@@ -1074,9 +1120,20 @@ public:
     ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::EmbeddingOp> emitter(
         embeddingOp, adaptor, rewriter);
 
+    mlir::RankedTensorType resultType =
+        mlir::cast<mlir::RankedTensorType>(embeddingOp.getResult().getType());
+    auto resultLayoutAttr =
+        mlir::cast<mlir::tt::ttnn::TTNNLayoutAttr>(resultType.getEncoding());
+    mlir::tt::ttnn::LayoutAttr layoutAttr = mlir::tt::ttnn::LayoutAttr::get(
+        embeddingOp.getContext(), resultLayoutAttr.isTiled()
+                                      ? mlir::tt::ttnn::Layout::Tile
+                                      : mlir::tt::ttnn::Layout::RowMajor);
+
     llvm::SmallVector<mlir::Attribute> args{
         emitter.emit(embeddingOp.getInput()),
         emitter.emit(embeddingOp.getWeight()),
+        emitter.emit(std::nullopt),
+        emitter.emit(layoutAttr),
     };
 
     emitter.replaceOp(*this, args);
@@ -1142,6 +1199,8 @@ public:
         emitter.template emit<::ttsl::SmallVector<int32_t>>(srcOp.getDimArg()),
         emitter.emit(srcOp.getKeepDim()),
         emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
     };
 
     emitter.replaceOp(*this, args);
@@ -1269,7 +1328,8 @@ public:
         emitter.emit(srcOp.getInputDtype()),
         emitter.emit(srcOp.getOutputDtype()),
         emitter.emit(srcOp.getConv2dConfig()),
-        /*compute_config_=*/emitter.emit(std::nullopt),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
         /*dram_slice_config=*/emitter.emit(std::nullopt),
     };
 
@@ -1327,7 +1387,135 @@ public:
         emitter.emit(srcOp.getInputDtype()),
         emitter.emit(srcOp.getOutputDtype()),
         emitter.emit(srcOp.getConv2dConfig()),
-        /*compute_config_=*/emitter.emit(std::nullopt),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
+    };
+
+    emitter.replaceOp(*this, args);
+
+    return success();
+  }
+};
+} // namespace
+
+// PrepareConvTranspose2dWeights op conversion pattern
+//
+namespace {
+class PrepareConvTranspose2dWeightsOpConversionPattern
+    : public TTNNToEmitCBaseOpConversionPattern<
+          mlir::tt::ttnn::PrepareConvTranspose2dWeightsOp> {
+
+private:
+  std::string getPrefixSearchPattern() const override {
+    return "ttnn.prepare_conv_transpose2d_weights";
+  }
+  std::string getPrefixSwapPattern() const override {
+    return "ttnn::operations::conv::conv_transpose2d::prepare_conv_"
+           "transpose2d_weights";
+  }
+
+public:
+  using TTNNToEmitCBaseOpConversionPattern<
+      mlir::tt::ttnn::PrepareConvTranspose2dWeightsOp>::
+      TTNNToEmitCBaseOpConversionPattern;
+
+  LogicalResult matchAndRewrite(
+      mlir::tt::ttnn::PrepareConvTranspose2dWeightsOp srcOp,
+      mlir::tt::ttnn::PrepareConvTranspose2dWeightsOp::Adaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override {
+
+    ttnn_to_emitc::EmitCTTNNEmitter<
+        mlir::tt::ttnn::PrepareConvTranspose2dWeightsOp>
+        emitter(srcOp, adaptor, rewriter);
+
+    llvm::SmallVector<mlir::Attribute> args{
+        emitter.emit(srcOp.getWeightTensor()),
+        emitter.emit(srcOp.getInputMemoryConfig()),
+        emitter.emit(srcOp.getInputTensorLayout()),
+        emitter.emit(srcOp.getWeightsFormat()),
+        emitter.emit(srcOp.getInChannels()),
+        emitter.emit(srcOp.getOutChannels()),
+        emitter.emit(srcOp.getBatchSize()),
+        emitter.emit(srcOp.getInputHeight()),
+        emitter.emit(srcOp.getInputWidth()),
+        emitter.emit<std::array<uint32_t, 2>>(srcOp.getKernelSizeAttr()),
+        emitter.emit<std::array<uint32_t, 2>>(srcOp.getStrideAttr()),
+        emitter.emit<
+            std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>>>(
+            srcOp.getPaddingAttr()),
+        emitter.emit<std::array<uint32_t, 2>>(srcOp.getDilationAttr()),
+        emitter.emit(srcOp.getHasBias()),
+        emitter.emit(srcOp.getGroups()),
+        emitter.emit(srcOp.getDevice()),
+        emitter.emit(srcOp.getInputDtype()),
+        emitter.emit(srcOp.getOutputDtype()),
+        emitter.emit(srcOp.getConv2dConfig()),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
+        emitter.emit(srcOp.getMirrorKernel()),
+        emitter.emit(srcOp.getConv2dSliceConfig()),
+    };
+
+    emitter.replaceOp(*this, args);
+
+    return success();
+  }
+};
+} // namespace
+
+// PrepareConvTranspose2dBias op conversion pattern
+//
+namespace {
+class PrepareConvTranspose2dBiasOpConversionPattern
+    : public TTNNToEmitCBaseOpConversionPattern<
+          mlir::tt::ttnn::PrepareConvTranspose2dBiasOp> {
+
+private:
+  std::string getPrefixSearchPattern() const override {
+    return "ttnn.prepare_conv_transpose2d_bias";
+  }
+  std::string getPrefixSwapPattern() const override {
+    return "ttnn::operations::conv::conv_transpose2d::prepare_conv_"
+           "transpose2d_bias";
+  }
+
+public:
+  using TTNNToEmitCBaseOpConversionPattern<
+      mlir::tt::ttnn::PrepareConvTranspose2dBiasOp>::
+      TTNNToEmitCBaseOpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(mlir::tt::ttnn::PrepareConvTranspose2dBiasOp srcOp,
+                  mlir::tt::ttnn::PrepareConvTranspose2dBiasOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+
+    ttnn_to_emitc::EmitCTTNNEmitter<
+        mlir::tt::ttnn::PrepareConvTranspose2dBiasOp>
+        emitter(srcOp, adaptor, rewriter);
+
+    llvm::SmallVector<mlir::Attribute> args{
+        emitter.emit(srcOp.getBiasTensor()),
+        emitter.emit(srcOp.getInputMemoryConfig()),
+        emitter.emit(srcOp.getInputTensorLayout()),
+        emitter.emit(srcOp.getInChannels()),
+        emitter.emit(srcOp.getOutChannels()),
+        emitter.emit(srcOp.getBatchSize()),
+        emitter.emit(srcOp.getInputHeight()),
+        emitter.emit(srcOp.getInputWidth()),
+        emitter.emit<std::array<uint32_t, 2>>(srcOp.getKernelSizeAttr()),
+        emitter.emit<std::array<uint32_t, 2>>(srcOp.getStrideAttr()),
+        emitter.emit<
+            std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>>>(
+            srcOp.getPaddingAttr()),
+        emitter.emit<std::array<uint32_t, 2>>(srcOp.getDilationAttr()),
+        emitter.emit(srcOp.getGroups()),
+        emitter.emit(srcOp.getDevice()),
+        emitter.emit(srcOp.getInputDtype()),
+        emitter.emit(srcOp.getOutputDtype()),
+        emitter.emit(srcOp.getConv2dConfig()),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
+        emitter.emit(srcOp.getConv2dSliceConfig()),
     };
 
     emitter.replaceOp(*this, args);
@@ -1374,9 +1562,65 @@ public:
         emitter.emit(srcOp.getDtype()),
         emitter.emit(srcOp.getBias()),
         emitter.emit(srcOp.getConv2dConfig()),
-        /*compute_config=*/emitter.emit(std::nullopt),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
         emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
         emitter.emit(srcOp.getConv2dSliceConfigAttr()),
+    };
+
+    emitter.replaceOp(*this, args);
+
+    return success();
+  }
+};
+} // namespace
+
+// Conv3d op conversion pattern
+//
+namespace {
+class Conv3dOpConversionPattern
+    : public TTNNToEmitCBaseOpConversionPattern<mlir::tt::ttnn::Conv3dOp> {
+
+public:
+  using TTNNToEmitCBaseOpConversionPattern<
+      mlir::tt::ttnn::Conv3dOp>::TTNNToEmitCBaseOpConversionPattern;
+
+  std::string getPrefixSearchPattern() const override { return "ttnn.conv3d"; }
+
+  std::string getPrefixSwapPattern() const override {
+    return "ttnn::experimental::conv3d";
+  }
+
+  LogicalResult
+  matchAndRewrite(mlir::tt::ttnn::Conv3dOp srcOp,
+                  mlir::tt::ttnn::Conv3dOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+
+    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::Conv3dOp> emitter(
+        srcOp, adaptor, rewriter);
+
+    // Get output dtype, default to BFLOAT16 if not specified
+    auto dtypeAttr = srcOp.getDtypeAttr();
+    auto outputDtype =
+        dtypeAttr ? dtypeAttr.getValue() : ttcore::DataType::BFloat16;
+
+    llvm::SmallVector<mlir::Attribute> args{
+        emitter.emit(srcOp.getInput()),
+        emitter.emit(srcOp.getWeight()),
+        emitter.emit(srcOp.getBias()),
+        emitter.emitConv3dConfig(srcOp.getConv3dConfig()),
+        emitter.emit(outputDtype),
+        emitter.emit(srcOp.getOutChannels()),
+        emitter.emit<std::array<uint32_t, 3>>(srcOp.getKernelSizeAttr()),
+        emitter.emit<std::array<uint32_t, 3>>(srcOp.getStrideAttr()),
+        emitter.emit<std::array<uint32_t, 3>>(srcOp.getPaddingAttr()),
+        emitter.emit<std::array<uint32_t, 3>>(
+            rewriter.getDenseI32ArrayAttr({1, 1, 1})), // dilation
+        emitter.emit(srcOp.getPaddingMode()),
+        emitter.emit(srcOp.getGroups()),
+        emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
     };
 
     emitter.replaceOp(*this, args);
@@ -1423,8 +1667,56 @@ public:
         emitter.emit(srcOp.getDtype()),
         emitter.emit(srcOp.getBias()),
         emitter.emit(srcOp.getConv2dConfig()),
-        /*compute_config=*/emitter.emit(std::nullopt),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
         emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
+        emitter.emit(srcOp.getConv2dSliceConfig()),
+    };
+
+    emitter.replaceOp(*this, args);
+
+    return success();
+  }
+};
+} // namespace
+
+// PadOp conversion pattern
+//
+namespace {
+class PadOpConversionPattern
+    : public TTNNToEmitCBaseOpConversionPattern<mlir::tt::ttnn::PadOp> {
+public:
+  using TTNNToEmitCBaseOpConversionPattern<
+      mlir::tt::ttnn::PadOp>::TTNNToEmitCBaseOpConversionPattern;
+  LogicalResult
+  matchAndRewrite(mlir::tt::ttnn::PadOp padOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+
+    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::PadOp> emitter(
+        padOp, adaptor, rewriter);
+
+    // Convert padding from flat array to ArrayAttr of DenseI32ArrayAttr pairs
+    auto paddingArray = padOp.getPadding();
+    llvm::SmallVector<mlir::Attribute, 4> paddingPairs;
+    for (size_t i = 0; i < paddingArray.size(); i += 2) {
+      mlir::SmallVector<int32_t, 2> paddingPair = {paddingArray[i],
+                                                   paddingArray[i + 1]};
+
+      paddingPairs.push_back(
+          mlir::DenseI32ArrayAttr::get(rewriter.getContext(), paddingPair));
+    }
+
+    mlir::ArrayAttr paddingPairsArrayAttr =
+        mlir::ArrayAttr::get(rewriter.getContext(), paddingPairs);
+
+    llvm::SmallVector<mlir::Attribute> args{
+        emitter.emit(padOp.getInput()),
+        emitter.emit<::ttsl::SmallVector<std::array<uint32_t, 2>>>(
+            paddingPairsArrayAttr),
+        emitter.emit(padOp.getValue()),
+        emitter.emit(padOp.getUseMulticore()),
+        emitter.emit(padOp.getMemoryConfig()) |
+            emitter.getMemoryConfig(padOp.getResult()),
     };
 
     emitter.replaceOp(*this, args);
@@ -1973,6 +2265,43 @@ public:
 };
 } // namespace
 
+// Dropout op conversion pattern
+//
+namespace {
+class DropoutOpConversionPattern
+    : public TTNNToEmitCBaseOpConversionPattern<mlir::tt::ttnn::DropoutOp> {
+private:
+  std::string getPrefixSearchPattern() const override { return "ttnn.dropout"; }
+  std::string getPrefixSwapPattern() const override {
+    return "ttnn::experimental::dropout";
+  }
+
+public:
+  using TTNNToEmitCBaseOpConversionPattern<
+      mlir::tt::ttnn::DropoutOp>::TTNNToEmitCBaseOpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(mlir::tt::ttnn::DropoutOp srcOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+
+    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::DropoutOp> emitter(
+        srcOp, adaptor, rewriter);
+
+    llvm::SmallVector<mlir::Attribute> args{
+        emitter.emit(srcOp.getInput()),
+        emitter.emit(srcOp.getProb()),
+        emitter.emit(srcOp.getScale()),
+        emitter.emit(srcOp.getSeed()),
+        emitter.emit(srcOp.getUsePerDeviceSeed()),
+    };
+
+    emitter.replaceOp(*this, args);
+
+    return success();
+  }
+};
+} // namespace
+
 // DeallocateOp conversion pattern
 //
 namespace {
@@ -2311,6 +2640,181 @@ public:
 };
 } // namespace
 
+// DistributeTensorOp conversion pattern
+//
+namespace {
+class DistributeTensorOpConversionPattern
+    : public TTNNToEmitCBaseOpConversionPattern<
+          mlir::tt::ttnn::DistributeTensorOp> {
+private:
+  std::string getPrefixSwapPattern() const override { return kDistributedNs; }
+
+  inline static const std::string kDistributedNs = "::ttnn::distributed::";
+
+public:
+  using TTNNToEmitCBaseOpConversionPattern<
+      mlir::tt::ttnn::DistributeTensorOp>::TTNNToEmitCBaseOpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(mlir::tt::ttnn::DistributeTensorOp srcOp,
+                  mlir::tt::ttnn::DistributeTensorOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+
+    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::DistributeTensorOp> emitter(
+        srcOp, adaptor, rewriter);
+
+    auto mapperConfigAttr = srcOp.getMapperConfig();
+
+    // Build placements code
+    std::string placementsCode = "{";
+    llvm::raw_string_ostream os(placementsCode);
+    auto placements = mapperConfigAttr.getPlacements();
+    llvm::interleave(
+        placements.begin(), placements.end(),
+        [&](const mlir::tt::ttnn::PlacementAttr &placement) {
+          if (placement.getType() == mlir::tt::ttnn::PlacementType::Replicate) {
+            os << kDistributedNs << "MeshMapperConfig"
+               << "::Placement{" << kDistributedNs << "MeshMapperConfig"
+               << "::Replicate{}}";
+          } else if (placement.getType() ==
+                     mlir::tt::ttnn::PlacementType::Shard) {
+            if (auto dimAttr = placement.getDim()) {
+              os << kDistributedNs << "MeshMapperConfig"
+                 << "::Placement{" << kDistributedNs << "MeshMapperConfig"
+                 << "::Shard{" << dimAttr.getValue().getSExtValue() << "}}";
+            }
+          }
+        },
+        [&] { os << ", "; });
+    os << "}";
+
+    // Build mesh shape code
+    std::string meshShapeCode =
+        emitter.createMeshShapeCode(mapperConfigAttr.getMeshShapeOverride());
+
+    // Build config code
+    std::string configCode = kDistributedNs + "MeshMapperConfig{";
+    configCode += placementsCode;
+    if (!meshShapeCode.empty()) {
+      configCode += ", " + meshShapeCode;
+    }
+    configCode += "}";
+
+    auto mapperConfigType = emitc::OpaqueType::get(
+        rewriter.getContext(), kDistributedNs + "MeshMapperConfig");
+    auto mapperConfigOpaqueAttr =
+        rewriter.getAttr<emitc::OpaqueAttr>(configCode);
+    auto mapperConfigOp = rewriter.create<emitc::ConstantOp>(
+        srcOp.getLoc(), mapperConfigType, mapperConfigOpaqueAttr);
+
+    auto meshDeviceRef = emitter.dereferenceToRef(
+        adaptor.getMeshDevice(), kDistributedNs + "MeshDevice&");
+
+    auto meshMapperType = emitc::OpaqueType::get(
+        rewriter.getContext(),
+        "::std::unique_ptr<" + kDistributedNs + "TensorToMesh>");
+    auto createMapperOp = rewriter.create<emitc::CallOpaqueOp>(
+        srcOp.getLoc(), meshMapperType,
+        rewriter.getStringAttr(kDistributedNs + "create_mesh_mapper"), nullptr,
+        nullptr,
+        llvm::SmallVector<mlir::Value>{meshDeviceRef,
+                                       mapperConfigOp.getResult()});
+
+    auto tensorToMeshRef = emitter.dereferenceUniquePtr(
+        createMapperOp.getResult(0), kDistributedNs + "TensorToMesh&");
+
+    llvm::SmallVector<mlir::Attribute> args{
+        emitter.emit(srcOp.getInput()),
+        emitter.emit(tensorToMeshRef, /*index=*/1)};
+
+    emitter.replaceOp(*this, args);
+    return success();
+  }
+};
+} // namespace
+
+// AggregateTensorOp conversion pattern
+//
+namespace {
+class AggregateTensorOpConversionPattern
+    : public TTNNToEmitCBaseOpConversionPattern<
+          mlir::tt::ttnn::AggregateTensorOp> {
+private:
+  std::string getPrefixSwapPattern() const override { return kDistributedNs; }
+
+  inline static const std::string kDistributedNs = "::ttnn::distributed::";
+
+public:
+  using TTNNToEmitCBaseOpConversionPattern<
+      mlir::tt::ttnn::AggregateTensorOp>::TTNNToEmitCBaseOpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(mlir::tt::ttnn::AggregateTensorOp srcOp,
+                  mlir::tt::ttnn::AggregateTensorOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+
+    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::AggregateTensorOp> emitter(
+        srcOp, adaptor, rewriter);
+
+    auto composerConfig = srcOp.getComposerConfig();
+
+    // Build dims code
+    std::string dimsCode = "{";
+    llvm::raw_string_ostream os(dimsCode);
+    auto dims = composerConfig.getDims();
+    llvm::interleave(
+        dims.begin(), dims.end(),
+        [&](const mlir::IntegerAttr &dimAttr) {
+          os << dimAttr.getValue().getSExtValue();
+        },
+        [&] { os << ", "; });
+    os << "}";
+
+    // Build mesh shape code
+    std::string meshShapeCode =
+        emitter.createMeshShapeCode(composerConfig.getMeshShapeOverride());
+
+    // Build config code
+    std::string configCode = kDistributedNs + "MeshComposerConfig{";
+    configCode += dimsCode;
+    if (!meshShapeCode.empty()) {
+      configCode += ", " + meshShapeCode;
+    }
+    configCode += "}";
+
+    auto composerConfigType = emitc::OpaqueType::get(
+        rewriter.getContext(), kDistributedNs + "MeshComposerConfig");
+    auto composerConfigOpaqueAttr =
+        rewriter.getAttr<emitc::OpaqueAttr>(configCode);
+    auto composerConfigOp = rewriter.create<emitc::ConstantOp>(
+        srcOp.getLoc(), composerConfigType, composerConfigOpaqueAttr);
+
+    auto meshDeviceRef = emitter.dereferenceToRef(
+        adaptor.getMeshDevice(), kDistributedNs + "MeshDevice&");
+
+    auto meshComposerType = emitc::OpaqueType::get(
+        rewriter.getContext(),
+        "::std::unique_ptr<" + kDistributedNs + "MeshToTensor>");
+    auto createComposerOp = rewriter.create<emitc::CallOpaqueOp>(
+        srcOp.getLoc(), meshComposerType,
+        rewriter.getStringAttr(kDistributedNs + "create_mesh_composer"),
+        nullptr, nullptr,
+        llvm::SmallVector<mlir::Value>{meshDeviceRef,
+                                       composerConfigOp.getResult()});
+
+    auto meshToTensorRef = emitter.dereferenceUniquePtr(
+        createComposerOp.getResult(0), kDistributedNs + "MeshToTensor&");
+
+    llvm::SmallVector<mlir::Attribute> args{
+        emitter.emit(srcOp.getInput()),
+        emitter.emit(meshToTensorRef, /*index=*/1)};
+
+    emitter.replaceOp(*this, args);
+    return success();
+  }
+};
+} // namespace
+
 // AllGatherOp conversion pattern
 //
 namespace {
@@ -2329,6 +2833,36 @@ public:
     llvm::SmallVector<mlir::Attribute> args{
         emitter.emit(srcOp.getInput()),
         emitter.emit(srcOp.getAllGatherDim()),
+        emitter.emit(srcOp.getClusterAxis()),
+        emitter.emitSubDeviceId(srcOp.getSubDeviceId()),
+        emitter.emit(srcOp.getMemoryConfig()),
+        emitter.emit(srcOp.getNumLinks()),
+        emitter.emit(srcOp.getTopology()),
+    };
+
+    emitter.replaceOp(*this, args);
+    return success();
+  }
+};
+} // namespace
+
+// AllReduceOp conversion pattern
+//
+namespace {
+class AllReduceOpConversionPattern
+    : public TTNNToEmitCBaseOpConversionPattern<mlir::tt::ttnn::AllReduceOp> {
+public:
+  using TTNNToEmitCBaseOpConversionPattern<
+      mlir::tt::ttnn::AllReduceOp>::TTNNToEmitCBaseOpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(mlir::tt::ttnn::AllReduceOp srcOp,
+                  mlir::tt::ttnn::AllReduceOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::AllReduceOp> emitter(
+        srcOp, adaptor, rewriter);
+    llvm::SmallVector<mlir::Attribute> args{
+        emitter.emit(srcOp.getInput()),
         emitter.emit(srcOp.getClusterAxis()),
         emitter.emitSubDeviceId(srcOp.getSubDeviceId()),
         emitter.emit(srcOp.getMemoryConfig()),
@@ -2394,39 +2928,10 @@ public:
         emitter.emit(srcOp.getSource()),
         emitter.emit(std::nullopt) |
             emitter.getMemoryConfig(srcOp.getResult()), // mem config
-        emitter.emit(std::nullopt)                      // opt_reduction
+        emitter.emit(std::nullopt),                     // opt_reduction_string
+        emitter.emit(std::nullopt)                      // sub_core_grid
     };
 
-    emitter.replaceOp(*this, args);
-    return success();
-  }
-};
-} // namespace
-
-// CollectivePermuteOp conversion pattern
-//
-namespace {
-class CollectivePermuteOpConversionPattern
-    : public TTNNToEmitCBaseOpConversionPattern<
-          mlir::tt::ttnn::CollectivePermuteOp> {
-public:
-  using TTNNToEmitCBaseOpConversionPattern<
-      mlir::tt::ttnn::CollectivePermuteOp>::TTNNToEmitCBaseOpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(mlir::tt::ttnn::CollectivePermuteOp srcOp,
-                  mlir::tt::ttnn::CollectivePermuteOp::Adaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-
-    rewriter.create<emitc::VerbatimOp>(
-        srcOp.getLoc(),
-        "assert(0 && \"Collective permute operation is "
-        "not supported in emitc yet.\"); // ::ttnn::collective_permute");
-    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::CollectivePermuteOp>
-        emitter(srcOp, adaptor, rewriter);
-    llvm::SmallVector<mlir::Attribute> args{
-        emitter.emit(srcOp.getInput()),
-    };
     emitter.replaceOp(*this, args);
     return success();
   }
@@ -2647,6 +3152,8 @@ public:
         emitter.emit(srcOp.getBias()),
         emitter.emit(/* output= */ std::nullopt),
         emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
     };
 
     emitter.replaceOp(*this, args);
@@ -2686,6 +3193,8 @@ public:
         emitter.emit(srcOp.getBias()),
         emitter.emit(/* output= */ std::nullopt),
         emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
     };
 
     // ttnn::batch_norm with training=true returns the output tensor and
@@ -2894,7 +3403,41 @@ public:
         emitter.emit(/* residual_input_tensor= */ std::nullopt),
         emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
         emitter.emit(/* program_config= */ std::nullopt),
-        emitter.emit(/* compute_kernel_config= */ std::nullopt),
+        emitter.template emit<::ttnn::WormholeComputeKernelConfig>(
+            srcOp.getComputeConfig()),
+    };
+
+    emitter.replaceOp(*this, args);
+
+    return success();
+  }
+};
+} // namespace
+
+// LayerNormOp conversion pattern
+//
+namespace {
+class LayerNormOpConversionPattern
+    : public TTNNToEmitCBaseOpConversionPattern<mlir::tt::ttnn::LayerNormOp> {
+public:
+  using TTNNToEmitCBaseOpConversionPattern<
+      mlir::tt::ttnn::LayerNormOp>::TTNNToEmitCBaseOpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(mlir::tt::ttnn::LayerNormOp srcOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+
+    ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::LayerNormOp> emitter(
+        srcOp, adaptor, rewriter);
+
+    llvm::SmallVector<mlir::Attribute> args{
+        emitter.emit(srcOp.getInput()),
+        emitter.emit(srcOp.getEpsilon()),
+        emitter.emit(srcOp.getWeight()),
+        emitter.emit(srcOp.getBias()),
+        emitter.emit(/* residual_input_tensor= */ std::nullopt),
+        emitter.emit(std::nullopt) | emitter.getMemoryConfig(srcOp.getResult()),
+        emitter.emit(/* program_config= */ std::nullopt),
     };
 
     emitter.replaceOp(*this, args);
@@ -3175,7 +3718,9 @@ private:
     return "ttnn.nlp_create_qkv_heads_decode";
   }
   std::string getPrefixSwapPattern() const override {
-    return "ttnn::experimental::nlp_create_qkv_heads_decode";
+    // Use the wrapper function that handles the non-const lvalue reference
+    // parameter internally.
+    return "ttnn::nlp_create_qkv_heads_decode_wrapper";
   }
 
 public:
@@ -3191,6 +3736,9 @@ public:
     ttnn_to_emitc::EmitCTTNNEmitter<mlir::tt::ttnn::NLPCreateQKVHeadsDecodeOp>
         emitter(srcOp, adaptor, rewriter);
 
+    // Note: optional_output_tensors is handled by the wrapper function, so we
+    // skip it here. The wrapper creates a local variable internally since the
+    // tt-metal API takes it as a non-const lvalue reference.
     llvm::SmallVector<mlir::Attribute> args{
         emitter.emit(srcOp.getInput()),
         emitter.emit(srcOp.getNumHeads()),
@@ -3204,12 +3752,21 @@ public:
     using OpReturnType =
         std::tuple<::ttnn::Tensor, ::ttnn::Tensor, ::ttnn::Tensor>;
 
+    // Explicitly build operands list - only include input and batch_offset
+    // (if present). Do NOT use adaptor.getOperands() as it may contain
+    // additional materialized operands.
+    llvm::SmallVector<mlir::Value> operands;
+    operands.push_back(adaptor.getInput());
+    if (srcOp.getBatchOffset()) {
+      operands.push_back(adaptor.getBatchOffset());
+    }
+
     auto nlpCreateQKVHeadsDecodeOp = rewriter.create<emitc::CallOpaqueOp>(
         srcOp.getLoc(),
         rewriter.getType<emitc::OpaqueType>(
             ttnn_to_emitc::TypeNameV<OpReturnType>),
         convertOpName(srcOp), rewriter.getArrayAttr(args),
-        /*template_args=*/nullptr, adaptor.getOperands());
+        /*template_args=*/nullptr, operands);
 
     llvm::SmallVector<mlir::Value, 3> results;
     for (std::size_t i = 0; i < srcOp.getNumResults(); ++i) {
@@ -4024,6 +4581,14 @@ void populateTTNNToEmitCPatterns(mlir::MLIRContext *ctx,
       EltwiseBinaryCompositeOpConversionPattern<mlir::tt::ttnn::Atan2Op>,
       PowScalarOpConversionPattern>(typeConverter, ctx);
 
+  // Experimental binary backward ops
+  //
+  patterns.add<ExperimentalGeluBackwardOpConversionPattern>(typeConverter, ctx);
+
+  // Experimental dropout op
+  //
+  patterns.add<DropoutOpConversionPattern>(typeConverter, ctx);
+
   // Eltwise ternary ops
   //
   patterns.add<EltwiseTernaryOpConversionPattern<mlir::tt::ttnn::WhereOp>>(
@@ -4031,13 +4596,13 @@ void populateTTNNToEmitCPatterns(mlir::MLIRContext *ctx,
 
   // Tensor manipulation ops
   //
-  patterns.add<TransposeOpConversionPattern, ConcatOpConversionPattern,
-               ReshapeOpConversionPattern, RepeatOpConversionPattern,
-               RepeatInterleaveOpConversionPattern,
-               SliceStaticOpConversionPattern, SliceDynamicOpConversionPattern,
-               SortOpConversionPattern, PermuteOpConversionPattern,
-               DefaultOpConversionPattern<mlir::tt::ttnn::PadOp>>(typeConverter,
-                                                                  ctx);
+  patterns
+      .add<TransposeOpConversionPattern, ConcatOpConversionPattern,
+           ReshapeOpConversionPattern, RepeatOpConversionPattern,
+           RepeatInterleaveOpConversionPattern, SliceStaticOpConversionPattern,
+           SliceDynamicOpConversionPattern, SortOpConversionPattern,
+           PermuteOpConversionPattern, PadOpConversionPattern>(typeConverter,
+                                                               ctx);
 
   // Quantization ops.
   //
@@ -4071,25 +4636,32 @@ void populateTTNNToEmitCPatterns(mlir::MLIRContext *ctx,
   //
   patterns.add<PrepareConv2dWeightsOpConversionPattern>(typeConverter, ctx);
   patterns.add<PrepareConv2dBiasOpConversionPattern>(typeConverter, ctx);
+  patterns.add<PrepareConvTranspose2dWeightsOpConversionPattern>(typeConverter,
+                                                                 ctx);
+  patterns.add<PrepareConvTranspose2dBiasOpConversionPattern>(typeConverter,
+                                                              ctx);
   patterns.add<Conv2dOpConversionPattern>(typeConverter, ctx);
+  patterns.add<Conv3dOpConversionPattern>(typeConverter, ctx);
   patterns.add<ConvTranspose2dOpConversionPattern>(typeConverter, ctx);
 
   // Other ops
   //
-  patterns.add<
-      SoftmaxOpConversionPattern, EmbeddingOpConversionPattern,
-      DefaultOpConversionPattern<mlir::tt::ttnn::EmbeddingBackwardOp>,
-      MorehCumSumOpConversionPattern, BatchNormInferenceOpConversionPattern,
-      BatchNormTrainingOpConversionPattern, RMSNormOpConversionPattern>(
-      typeConverter, ctx);
+  patterns.add<SoftmaxOpConversionPattern, EmbeddingOpConversionPattern,
+               DefaultOpConversionPattern<mlir::tt::ttnn::EmbeddingBackwardOp>,
+               MorehCumSumOpConversionPattern,
+               BatchNormInferenceOpConversionPattern,
+               BatchNormTrainingOpConversionPattern, RMSNormOpConversionPattern,
+               LayerNormOpConversionPattern>(typeConverter, ctx);
 
   // CCL ops
   //
   patterns.add<AllGatherOpConversionPattern>(typeConverter, ctx);
+  patterns.add<AllReduceOpConversionPattern>(typeConverter, ctx);
   patterns.add<ReduceScatterOpConversionPattern>(typeConverter, ctx);
   patterns.add<ScatterOpConversionPattern>(typeConverter, ctx);
-  patterns.add<CollectivePermuteOpConversionPattern>(typeConverter, ctx);
   patterns.add<MeshShardOpConversionPattern>(typeConverter, ctx);
+  patterns.add<DistributeTensorOpConversionPattern>(typeConverter, ctx);
+  patterns.add<AggregateTensorOpConversionPattern>(typeConverter, ctx);
   patterns.add<PointToPointOpConversionPattern>(typeConverter, ctx);
 
   // KV Cache ops

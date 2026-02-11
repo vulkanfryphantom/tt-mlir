@@ -4,132 +4,34 @@
 
 #include "ttmlir/Dialect/D2M/Transforms/Passes.h"
 
+#include "ttmlir/AffineMapAnalysis.h"
+#include "ttmlir/AffineMapUtils.h"
 #include "ttmlir/Asserts.h"
-#include "ttmlir/Dialect/D2M/IR/D2M.h"
 #include "ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.h"
 #include "ttmlir/Dialect/D2M/Utils/Utils.h"
 #include "ttmlir/Dialect/D2M/Utils/VirtualGrid.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCore.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
+#include "ttmlir/Utils.h"
 
-#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/AffineMap.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Support/Debug.h"
+
+#include <cstdint>
 
 namespace mlir::tt::d2m {
-
-// Compute dimension alignments for a MetalLayoutAttr that align to the worker
-// grid shape for a given operation. This extends basic tile alignment (32x32)
-// with grid-aware strategies to maximize worker utilization.
-//
-// For example, tensor<4x43x7> with grid<8x8> and tile<32x32>:
-// - Basic tile alignments: 1x32x32
-// - Tile-aligned logical shape: 4x64x32
-// - Collapsed physical shape: 256x32
-// - Grid & shard: 256x32 / 32x32 = 8x1
-// - Result: 8 workers, each with a 1x1 tile shard
-// This achieves good worker utilization with padding at tensor buffer ends,
-// minimizing memory access stride issues.
-//
-// However, consider tensor<9x43x7> with the same grid and tile:
-// - Collapsed physical shape: 576x32
-// - Without grid alignment: 576x32 with 8x8 grid gives uneven distribution
-// - With grid alignment (256x32x32): forces shape to 768x32
-// - Grid & shard: 768x32 / 32x32 = 24x1
-// - Result: More even distribution, though creates 'unnatural' shards
-//
-// For a collapsed shape of 31x33x447 with grid<8x8>:
-// - Basic alignments: 1x32x32 (from TTIRToD2M)
-// - Last dim exceeds tile*grid threshold (32*8=256)
-// - Grid-aware alignments: 1x32x256
-// - Forces shape: 31x64x512 to saturate the 8x8 worker grid
-//
-// This strategy trades some padding overhead for better worker utilization and
-// more predictable NoC traffic patterns.
-static llvm::SmallVector<int64_t>
-computeGridAwareDimAlignments(ArrayRef<int64_t> logicalShape,
-                              ArrayRef<int64_t> deviceGridShape,
-                              ArrayRef<int64_t> normalizedIntervals) {
-  constexpr std::array<int64_t, 2> tileShape =
-      ttcore::TileType::getDefaultShape();
-
-  const int64_t logicalRank = logicalShape.size();
-  const int64_t deviceGridRank = deviceGridShape.size();
-  const int64_t tensorGridRank = normalizedIntervals.size() / 2;
-
-  assert(logicalRank >= 2);
-  assert(deviceGridRank == 2);
-  assert(normalizedIntervals.size() % 2 == 0);
-  assert(deviceGridRank <= tensorGridRank);
-
-  llvm::SmallVector<int64_t> alignments(logicalRank, 1);
-
-  // Process the last two intervals (which map to the 2D tile shape) and apply
-  // grid-aware alignments to saturate the worker grid when possible.
-  for (int64_t idx = -1; idx >= -2; idx--) {
-    const int64_t tileIdx = tileShape.size() + idx;
-    const int64_t tileDim = tileShape[tileIdx];
-
-    const int64_t gridIdx = deviceGridRank + idx;
-    const int64_t gridDim = deviceGridShape[gridIdx];
-
-    const int64_t intvIdx = tensorGridRank + idx;
-
-    const int64_t gridAlignmentThreshold = gridDim * tileDim;
-
-    const int64_t intervalStart = normalizedIntervals[intvIdx * 2];
-    const int64_t intervalEnd = normalizedIntervals[intvIdx * 2 + 1] - 1;
-
-    // Calculate the collapsed size for this interval by multiplying dimensions
-    // within the interval, applying tile alignment to the last two logical
-    // dims.
-    int64_t collapsedSize = 1;
-    for (int64_t i = intervalEnd; i >= intervalStart; i--) {
-      if (i >= logicalRank - 2) {
-        collapsedSize *= ttmlir::utils::alignUp(logicalShape[i], tileDim);
-      } else {
-        collapsedSize *= logicalShape[i];
-      }
-    }
-
-    // If the collapsed size exceeds the grid threshold, align to the grid
-    // boundary to distribute work evenly across cores; otherwise just align
-    // to tile boundaries.
-    const bool alignToGrid = collapsedSize > gridAlignmentThreshold;
-    const int64_t alignment = alignToGrid ? gridAlignmentThreshold : tileDim;
-
-    // Apply the alignment to the appropriate dimension(s) in the interval.
-    // Assumes collapsed intervals are always <[[0, N-2], [N-1, N]]>.
-    if (intervalStart == intervalEnd) {
-      alignments[intervalEnd] = alignment;
-    } else {
-      assert(idx == -2);
-      assert(intervalEnd == logicalRank - 2);
-      alignments[intervalEnd] = tileDim;
-      // For multi-dimension intervals, apply grid alignment to the leading
-      // dimension to avoid redundant alignments (e.g., [32x32]x32 ->
-      // [1x32]x32).
-      if (alignToGrid) {
-        alignments[intervalStart] = alignment;
-      }
-    }
-  }
-  assert(alignments[logicalRank - 1] % tileShape[1] == 0);
-  assert(alignments[logicalRank - 2] % tileShape[0] == 0);
-  return alignments;
-}
 
 //--------------------------------------------------------
 // Virtual Grid
 //--------------------------------------------------------
 
-std::pair<unsigned, double>
+static std::pair<unsigned, double>
 findMaxDimAndAspectRatio(ArrayRef<int64_t> physicalShape) {
 
   // Find max aspect ratio between any dim and the other dims combined.
@@ -151,37 +53,78 @@ findMaxDimAndAspectRatio(ArrayRef<int64_t> physicalShape) {
   return {maxDimIndex, aspectRatio};
 }
 
-int64_t getTargetGridVolume(ArrayRef<int64_t> targetSquareGridShape) {
-  return std::accumulate(targetSquareGridShape.begin(),
-                         targetSquareGridShape.end(), uint64_t{1},
-                         std::multiplies<uint64_t>());
-}
+static llvm::SmallVector<int64_t>
+computeOptimalBlockShardedGrid(ArrayRef<int64_t> physicalShape,
+                               ArrayRef<int64_t> targetSquareGridShape);
 
-llvm::SmallVector<int64_t>
+static llvm::SmallVector<int64_t>
 computeOptimalVirtualGrid(ArrayRef<int64_t> physicalShape,
                           ArrayRef<int64_t> targetSquareGridShape) {
 
+  int64_t targetGridVolume = ttmlir::utils::volume(targetSquareGridShape);
+  if (physicalShape.size() != 2) {
+
+    // Compute factors for all dims.
+    SmallVector<SmallVector<int64_t>> factors =
+        llvm::to_vector(llvm::map_range(physicalShape, [](int64_t dim) {
+          return ttmlir::utils::getFactors(dim);
+        }));
+
+    auto factorCombinations =
+        ttmlir::utils::computeCartesianProduct<int64_t>(factors);
+
+    // Find grid with the greatest volume that is less than or equal to the
+    // target grid volume.
+    SmallVector<int64_t> bestGrid = {0};
+    int64_t bestGridVolume = 0;
+    for (const auto &grid : factorCombinations) {
+      int64_t gridVolume = ttmlir::utils::volume<int64_t>(grid);
+      if (gridVolume <= targetGridVolume && gridVolume > bestGridVolume) {
+        auto physGrid = utils::findLegalPhysicalGridForVolume(
+            gridVolume, targetSquareGridShape);
+        if (!physGrid.empty()) {
+
+          bestGrid = grid;
+          bestGridVolume = ttmlir::utils::volume<int64_t>(bestGrid);
+        }
+      }
+    }
+    return bestGrid;
+  }
+
+  // If not ND sharded, compute grid for 2D height or width sharding (Nx1, 1xN).
   auto [shardedDimIndex, aspectRatio] = findMaxDimAndAspectRatio(physicalShape);
 
-  // for now, can only support if largest dim is divisible by grid volume
-  int64_t gridVolume = getTargetGridVolume(targetSquareGridShape);
-  TT_assertv((physicalShape[shardedDimIndex] % gridVolume == 0),
-             "Sharded dimension in virtual gridPhysical shape dimension is "
-             "not divisible by grid volume {1}",
-             shardedDimIndex, gridVolume);
+  // Find the largest factor of the sharded dimension that fits within the
+  // target grid volume.
+  int64_t bestFactor = 0;
+  for (int64_t factor : llvm::reverse(
+           ttmlir::utils::getFactors(physicalShape[shardedDimIndex]))) {
+    if (factor <= targetGridVolume) {
+      auto physGrid =
+          utils::findLegalPhysicalGridForVolume(factor, targetSquareGridShape);
+      if (!physGrid.empty()) {
+        bestFactor = factor;
+        break;
+      }
+    }
+  }
+
+  // If packing utilization is too low (<=25%), signal infeasibility by
+  // returning an empty grid so the caller can fall back to block sharding.
+  if (bestFactor == 0 ||
+      bestFactor <= static_cast<int64_t>(0.25 * targetGridVolume)) {
+    return {};
+  }
 
   llvm::SmallVector<int64_t> grid;
   for (size_t i = 0; i < physicalShape.size(); ++i) {
     if (i == shardedDimIndex) {
-      grid.push_back(gridVolume);
+      grid.push_back(bestFactor);
     } else {
       grid.push_back(1);
     }
   }
-  int64_t virtualGridVolume =
-      std::accumulate(grid.begin(), grid.end(), 1, std::multiplies<int64_t>());
-  TT_assertv((virtualGridVolume % gridVolume == 0),
-             "Virtual grid volume should be divisible by target grid volume");
   return grid;
 }
 
@@ -209,9 +152,10 @@ static llvm::SmallVector<int64_t> computePhysicalShape(
     tileShape = llvm::to_vector(ttcore::TileType::getDefaultShape());
   }
 
-  llvm::SmallVector<int64_t> alignments = computeGridAwareDimAlignments(
-      layout.getLogicalShape(), targetSquareGridShape,
-      layout.getNormalizedIntervals());
+  llvm::SmallVector<int64_t> alignments =
+      ttcore::MetalLayoutAttr::computeGridAwareDimAlignments(
+          layout.getLogicalShape(), targetSquareGridShape,
+          layout.getNormalizedIntervals());
 
   auto tempLayout = ttcore::MetalLayoutAttr::get(
       builder.getContext(), layout.getLogicalShape(), layout.getOobVal(),
@@ -257,35 +201,135 @@ computeOptimalBlockShardedGrid(ArrayRef<int64_t> physicalShape,
 // The following is a simple heuristic that determines (A) if a tensor _can_
 // be implemented as a virtual grid and (B) if it makes sense to do so based
 // on low grid utilization with regular block sharding.
-bool shouldImplementAsVirtualGrid(ArrayRef<int64_t> physicalShape,
-                                  ArrayRef<int64_t> targetSquareGridShape) {
+static bool
+shouldImplementAsVirtualGrid(RankedTensorType tensorType,
+                             ArrayRef<int64_t> physicalShape,
+                             ArrayRef<int64_t> targetSquareGridShape) {
 
-  // For now, only 2D virtual grids are supported.
-  if (physicalShape.size() != 2) {
+  ttcore::MetalLayoutAttr layout =
+      mlir::cast<ttcore::MetalLayoutAttr>(tensorType.getEncoding());
+
+  // For now, only non-collapsed 2D virtual grids on L1 are supported.
+  if (layout.hasNonTrivialCollapsedDims(tensorType.getShape()) ||
+      layout.getMemoryLayout() == ttcore::TensorMemoryLayout::Interleaved) {
     return false;
   }
+  if (physicalShape.size() != 2) {
+    return true;
+  }
 
-  auto [maxRatioIndex, aspectRatio] = findMaxDimAndAspectRatio(physicalShape);
   auto regularShardedGridVolume = ttmlir::utils::volume<int64_t>(
       computeOptimalBlockShardedGrid(physicalShape, targetSquareGridShape));
-  int64_t targetGridVolume = getTargetGridVolume(targetSquareGridShape);
+  int64_t targetGridVolume =
+      ttmlir::utils::volume<int64_t>(targetSquareGridShape);
   bool lowGridUtilization = regularShardedGridVolume < 0.5 * targetGridVolume;
-  bool dimIsDivisibleByGridVolume =
-      physicalShape[maxRatioIndex] % targetGridVolume == 0;
-  return lowGridUtilization && dimIsDivisibleByGridVolume;
+  return lowGridUtilization;
 }
 
 static std::pair<llvm::SmallVector<int64_t>, bool>
-computeOptimalGrid(ArrayRef<int64_t> physicalShape,
-                   ArrayRef<int64_t> targetSquareGridShape,
-                   bool isInterleaved) {
-  if (!isInterleaved &&
-      shouldImplementAsVirtualGrid(physicalShape, targetSquareGridShape)) {
-    return {computeOptimalVirtualGrid(physicalShape, targetSquareGridShape),
-            true};
+computeOptimalGrid(mlir::RankedTensorType tensorType,
+                   ArrayRef<int64_t> physicalShape,
+                   ArrayRef<int64_t> targetSquareGridShape) {
+  if (shouldImplementAsVirtualGrid(tensorType, physicalShape,
+                                   targetSquareGridShape)) {
+    auto virtualGrid =
+        computeOptimalVirtualGrid(physicalShape, targetSquareGridShape);
+    if (!virtualGrid.empty()) {
+      return {virtualGrid, true};
+    }
   }
   return {computeOptimalBlockShardedGrid(physicalShape, targetSquareGridShape),
           false};
+}
+
+static ttcore::MetalLayoutAttr layoutWithOptimalGrid(
+    ttcore::MetalLayoutAttr oldLayout, ArrayRef<int64_t> targetGridShape,
+    ArrayRef<int64_t> targetSquareGridShape, ArrayRef<int64_t> optimalGrid,
+    bool isVirtualGrid, OpBuilder &builder) {
+  auto collapsedIntervals = oldLayout.getCollapsedIntervals();
+
+  llvm::SmallVector<int64_t> newDimAlignments =
+      ttcore::MetalLayoutAttr::computeGridAwareDimAlignments(
+          oldLayout.getLogicalShape(), targetSquareGridShape,
+          oldLayout.getNormalizedIntervals());
+
+  // If using a virtual grid, compute required forward index affine map.
+  AffineMap indexAffineMap = oldLayout.getIndexAffineMap();
+  if (isVirtualGrid) {
+    auto physicalGridShape = utils::findLegalPhysicalGridForVolume(
+        ttmlir::utils::volume(optimalGrid), targetSquareGridShape);
+    // At this point, it should be guaranteed that we can find a legal physical
+    // grid
+    TT_assertv(!physicalGridShape.empty(),
+               "Unable to find 2D rect that can fit virtual grid {} within "
+               "device grid {}",
+               ttmlir::utils::formatIterable(optimalGrid, "x"),
+               ttmlir::utils::formatIterable(targetSquareGridShape, "x"));
+    auto [fwdMap, _] = ttmlir::d2m::utils::grids::createCoreVirtMaps(
+        builder.getContext(), optimalGrid, physicalGridShape);
+    indexAffineMap = fwdMap;
+  }
+
+  return ttcore::MetalLayoutAttr::get(
+      builder.getContext(), oldLayout.getLogicalShape(), oldLayout.getOobVal(),
+      oldLayout.getMemorySpace(), oldLayout.getMemoryLayout(),
+      collapsedIntervals, newDimAlignments, indexAffineMap);
+}
+
+static RankedTensorType tensorWithOptimalGrid(
+    RankedTensorType oldTensor, ArrayRef<int64_t> targetGridShape,
+    ArrayRef<int64_t> targetSquareGridShape, ArrayRef<int64_t> optimalGrid,
+    bool isVirtualGrid, OpBuilder &builder) {
+  auto oldLayout = mlir::cast<ttcore::MetalLayoutAttr>(oldTensor.getEncoding());
+
+  llvm::SmallVector<int64_t> tileShape;
+  Type elementType = oldTensor.getElementType();
+  if (auto tileType = mlir::dyn_cast<ttcore::TileType>(elementType)) {
+    tileShape = llvm::to_vector(tileType.getShape());
+    elementType = tileType.getElementType();
+  }
+
+  ttcore::MetalLayoutAttr newLayout =
+      layoutWithOptimalGrid(oldLayout, targetGridShape, targetSquareGridShape,
+                            optimalGrid, isVirtualGrid, builder);
+
+  llvm::SmallVector<int64_t> deviceShape = newLayout.getDeviceShape(
+      optimalGrid, llvm::ArrayRef(tileShape.data(), tileShape.size()));
+
+  Type newElementType =
+      tileShape.empty()
+          ? elementType
+          : ttcore::TileType::get(elementType, llvm::ArrayRef(tileShape));
+  return RankedTensorType::get(deviceShape, newElementType, newLayout);
+}
+
+// Verify that a StreamLayoutOp result is used by a single GenericOp only.
+// Returns the GenericOp if valid, nullptr otherwise.
+static d2m::GenericOp
+verifyStreamLayoutUsedBySingleGeneric(d2m::StreamLayoutOp streamLayoutOp) {
+  d2m::GenericOp parentGeneric = nullptr;
+
+  for (auto &streamUse : streamLayoutOp.getResult().getUses()) {
+    mlir::Operation *streamUser = streamUse.getOwner();
+
+    d2m::GenericOp streamUseGeneric =
+        mlir::dyn_cast<d2m::GenericOp>(streamUser);
+    if (!streamUseGeneric) {
+      streamUseGeneric = streamUser->getParentOfType<d2m::GenericOp>();
+    }
+
+    TT_assertv(streamUseGeneric,
+               "StreamLayout (fed by ToLayout) must be used by a GenericOp");
+
+    if (!parentGeneric) {
+      parentGeneric = streamUseGeneric;
+    } else if (parentGeneric != streamUseGeneric) {
+      TT_assertv(false, "StreamLayout (fed by ToLayout) should only be "
+                        "used within one GenericOp");
+    }
+  }
+
+  return parentGeneric;
 }
 
 // Update a ToLayoutOp and its associated EmptyOp to use a specified grid by
@@ -314,13 +358,6 @@ static void optimizeToLayoutGrid(d2m::ToLayoutOp toLayoutOp,
     return;
   }
 
-  llvm::SmallVector<int64_t> tileShape;
-  Type elementType = outputType.getElementType();
-  if (auto tileType = mlir::dyn_cast<ttcore::TileType>(elementType)) {
-    tileShape = llvm::to_vector(tileType.getShape());
-    elementType = tileType.getElementType();
-  }
-
   bool needsOptimization = false;
   for (int64_t g : optimalGrid) {
     if (g > 1) {
@@ -333,45 +370,70 @@ static void optimizeToLayoutGrid(d2m::ToLayoutOp toLayoutOp,
     return;
   }
 
-  auto collapsedIntervals = oldLayout.getCollapsedIntervals();
-
-  llvm::SmallVector<int64_t> newDimAlignments = computeGridAwareDimAlignments(
-      oldLayout.getLogicalShape(), targetSquareGridShape,
-      oldLayout.getNormalizedIntervals());
-
-  // If using a virtual grid, compute required forward index affine map.
-  AffineMap indexAffineMap = AffineMap::get(builder.getContext());
-  if (isVirtualGrid) {
-    auto [fwdMap, _] = ttmlir::d2m::utils::grids::createCoreVirtMaps(
-        builder.getContext(), optimalGrid, targetSquareGridShape);
-    indexAffineMap = fwdMap;
-  }
-
-  auto newLayout = ttcore::MetalLayoutAttr::get(
-      builder.getContext(), oldLayout.getLogicalShape(), oldLayout.getOobVal(),
-      oldLayout.getMemorySpace(), oldLayout.getMemoryLayout(),
-      collapsedIntervals, newDimAlignments, indexAffineMap);
-
-  llvm::SmallVector<int64_t> shardedShape = newLayout.getDeviceShape(
-      optimalGrid, llvm::ArrayRef(tileShape.data(), tileShape.size()));
-
+  RankedTensorType newTensorType =
+      tensorWithOptimalGrid(outputType, targetGridShape, targetSquareGridShape,
+                            optimalGrid, isVirtualGrid, builder);
   builder.setInsertionPoint(emptyOp);
-  Type newElementType =
-      tileShape.empty()
-          ? elementType
-          : ttcore::TileType::get(elementType, llvm::ArrayRef(tileShape));
-  auto newEmptyOp = builder.create<d2m::EmptyOp>(emptyOp.getLoc(), shardedShape,
-                                                 newElementType, newLayout);
+  auto newEmptyOp =
+      builder.create<d2m::EmptyOp>(emptyOp.getLoc(), newTensorType);
 
   builder.setInsertionPoint(toLayoutOp);
   auto newToLayoutOp = builder.create<d2m::ToLayoutOp>(
       toLayoutOp.getLoc(), toLayoutOp.getInput(), newEmptyOp);
 
-  // We expect the ToLayout to be used only by the GenericOp we're optimizing.
-  // Assert this assumption to catch unexpected sharing.
-  assert(toLayoutOp.getResult(0).hasOneUse() &&
-         "ToLayout should only be used by the GenericOp being optimized");
-  toLayoutOp.getResult(0).replaceAllUsesWith(newToLayoutOp.getResult(0));
+  // Reblock it back to original shape to preserve IR correctness.
+  auto viewOutputType =
+      utils::reblockTensor(newTensorType, oldLayout.getGridShape(outputType));
+  auto view = builder.create<d2m::ViewLayoutOp>(
+      toLayoutOp.getLoc(), viewOutputType, newToLayoutOp.getResult(0));
+
+  // We expect the ToLayout to be used in one of two ways:
+  // 1. Directly by a single GenericOp (or operations within its region)
+  // 2. By a stream_layout operation, where the stream_layout result is then
+  //    used by a single GenericOp
+  d2m::GenericOp parentGeneric = nullptr;
+
+  for (auto &use : toLayoutOp.getResult(0).getUses()) {
+    mlir::Operation *user = use.getOwner();
+
+    // Check if this use is by a stream_layout operation
+    if (auto streamLayoutOp = mlir::dyn_cast<d2m::StreamLayoutOp>(user)) {
+      // Verify that the stream_layout result is used by a single GenericOp
+      d2m::GenericOp streamParentGeneric =
+          verifyStreamLayoutUsedBySingleGeneric(streamLayoutOp);
+
+      // Track the GenericOp that uses the stream_layout
+      if (streamParentGeneric) {
+        if (!parentGeneric) {
+          parentGeneric = streamParentGeneric;
+        } else if (parentGeneric != streamParentGeneric) {
+          TT_assertv(false,
+                     "ToLayout should only be used within one GenericOp");
+        }
+      }
+      continue;
+    }
+
+    // Find the parent GenericOp for this use.
+    // The user might be the GenericOp itself (if it's an operand), or
+    // it might be an operation nested within the GenericOp's regions.
+    d2m::GenericOp useGeneric = mlir::dyn_cast<d2m::GenericOp>(user);
+    if (!useGeneric) {
+      useGeneric = user->getParentOfType<d2m::GenericOp>();
+    }
+
+    TT_assertv(useGeneric,
+               "ToLayout result must be used by a single GenericOp or a single "
+               "StreamLayout that is an input to a single GenericOp");
+
+    if (!parentGeneric) {
+      parentGeneric = useGeneric;
+    } else if (parentGeneric != useGeneric) {
+      // Use is within a different GenericOp
+      TT_assertv(false, "ToLayout should only be used within one GenericOp");
+    }
+  }
+  toLayoutOp.getResult(0).replaceAllUsesWith(view.getResult());
 
   toLayoutOp.erase();
   if (emptyOp.getResult().use_empty()) {
@@ -391,17 +453,142 @@ struct StreamLayoutUpdateInfo {
   bool isVirtualGrid = false;
 };
 
+struct EmptyUpdateInfo {
+  d2m::EmptyOp op;
+  llvm::SmallVector<int64_t> grid;
+  bool isVirtualGrid = false;
+};
+
+// This function normalizes the operand grids for a generic operation by
+// ensuring that the grids are consistent across all operands that share the
+// same loop dimension. We also need to make sure that the grids respect any
+// constraints implied by the outputs' grids. If multiple operands participate
+// in the same loop dimension, the corresponding grid extents must agree.
+static llvm::SmallVector<llvm::SmallVector<int64_t>>
+normalizeOperandGridsForGeneric(
+    d2m::GenericOp genericOp,
+    ArrayRef<llvm::SmallVector<int64_t>> optimalOperandGrids) {
+  if (optimalOperandGrids.empty()) {
+    return {};
+  }
+
+  TT_assert(optimalOperandGrids.size() == genericOp.getNumOperands());
+
+  // First, normalize input operand grids for operands that share loop
+  // dimensions. For example, in a matmul, the two inputs share the reduction
+  // dimension. If their independently chosen optimal grids differ along that
+  // dimension, promote the grid factor for that *dimension only* to the
+  // maximum across all inputs that share it.
+  llvm::SmallVector<llvm::SmallVector<int64_t>> normalizedOperandGrids(
+      optimalOperandGrids.begin(), optimalOperandGrids.end());
+
+  uint64_t numInputs = genericOp.getNumDpsInputs();
+  // Map: loopDim -> list of (operandIndex, operandDimIdx) pairs that reference
+  // this loop dimension in their indexing maps.
+  llvm::DenseMap<int64_t, llvm::SmallVector<std::pair<uint64_t, uint64_t>>>
+      dimToInputOperandDims;
+
+  auto indexingMaps = genericOp.getIndexingMapsValue();
+  for (uint64_t operandIndex = 0; operandIndex < numInputs; ++operandIndex) {
+    AffineMap operandIndexingMap = indexingMaps[operandIndex];
+    auto results = operandIndexingMap.getResults();
+    for (auto [operandDimIdx, expr] : llvm::enumerate(results)) {
+      auto dimExpr = mlir::dyn_cast<AffineDimExpr>(expr);
+      if (!dimExpr) {
+        continue;
+      }
+      int64_t loopDim = dimExpr.getPosition();
+      dimToInputOperandDims[loopDim].push_back(
+          std::make_pair(operandIndex, static_cast<uint64_t>(operandDimIdx)));
+    }
+  }
+
+  // For each loop dimension that is used by multiple inputs, promote the grid
+  // size associated with that loop dimension to the maximum across those
+  // inputs.
+  for (auto &it : dimToInputOperandDims) {
+    auto &entries = it.second;
+    if (entries.size() < 2) {
+      continue;
+    }
+
+    int64_t maxFactor = 0;
+    TT_assertv(
+        entries.size() <= normalizedOperandGrids.size(),
+        "adjusted operand grids size does not match dim-operand mapping size");
+    for (auto [operandIndex, operandDimIdx] : entries) {
+      TT_assertv(operandDimIdx < normalizedOperandGrids[operandIndex].size(),
+                 "operand dim index out of bounds on adjusted operand grids");
+      maxFactor = std::max(maxFactor,
+                           normalizedOperandGrids[operandIndex][operandDimIdx]);
+    }
+    for (auto [operandIndex, operandDimIdx] : entries) {
+      TT_assertv(operandDimIdx < normalizedOperandGrids[operandIndex].size(),
+                 "operand dim index out of bounds on adjusted operand grids");
+      normalizedOperandGrids[operandIndex][operandDimIdx] = maxFactor;
+    }
+  }
+
+  // Compute grid dim constraints implied by the generic's outputs. These
+  // constraints describe which loop dimensions must agree across operands.
+  auto outputIndexingMap =
+      genericOp.getIndexingMapsValue()[genericOp.getOutputs()
+                                           .getBeginOperandIndex()];
+  auto outputShape =
+      optimalOperandGrids[genericOp.getOutputs().getBeginOperandIndex()];
+  std::optional<SmallVector<int64_t>> outputConstraints =
+      utils::computeDimConstraints(
+          llvm::ArrayRef<AffineMap>(outputIndexingMap),
+          llvm::ArrayRef<SmallVector<int64_t>>(outputShape));
+
+  // Ensure that input operand grid shapes respect any constraints implied by
+  // the outputs' grids. If multiple operands participate in the same loop
+  // dimension, the corresponding grid extents must agree.
+  if (outputConstraints) {
+    for (auto [operandIndex, operand] :
+         llvm::enumerate(genericOp->getOpOperands())) {
+      if (genericOp.isDpsInit(&operand)) {
+        continue;
+      }
+
+      AffineMap indexingMap = genericOp.getIndexingMap(operandIndex);
+      auto results = indexingMap.getResults();
+      TT_assertv(results.size() == normalizedOperandGrids[operandIndex].size(),
+                 "indexing map results size does not match normalized operand "
+                 "grids size");
+
+      for (auto [resultIdx, expr] : llvm::enumerate(results)) {
+        auto dimExpr = mlir::dyn_cast<AffineDimExpr>(expr);
+        if (!dimExpr) {
+          continue;
+        }
+        int64_t dimPos = dimExpr.getPosition();
+        int64_t constraint = (*outputConstraints)[dimPos];
+        if (constraint != 0) {
+          normalizedOperandGrids[operandIndex][resultIdx] = constraint;
+        }
+      }
+    }
+  }
+
+  return normalizedOperandGrids;
+}
+
 // Phase 1: Analyze each operand of a GenericOp and compute optimal grids.
 // We compute grids independently per operand to mirror the old TTIRToD2M
 // behavior, ensuring compatibility with existing grid assignment logic.
-static std::pair<llvm::SmallVector<ToLayoutUpdateInfo>,
-                 llvm::SmallVector<StreamLayoutUpdateInfo>>
+static std::tuple<llvm::SmallVector<llvm::SmallVector<int64_t>>,
+                  llvm::SmallVector<ToLayoutUpdateInfo>,
+                  llvm::SmallVector<StreamLayoutUpdateInfo>,
+                  llvm::SmallVector<EmptyUpdateInfo>>
 analyzeOperandsAndComputeGrids(d2m::GenericOp genericOp,
                                ArrayRef<int64_t> targetGridShape,
                                ArrayRef<int64_t> targetSquareGridShape) {
   OpBuilder builder(genericOp->getContext());
+  SmallVector<SmallVector<int64_t>> optimalOperandGrids;
   llvm::SmallVector<ToLayoutUpdateInfo> toLayoutsToUpdate;
   llvm::SmallVector<StreamLayoutUpdateInfo> streamLayoutsToUpdate;
+  llvm::SmallVector<EmptyUpdateInfo> emptyOpsToUpdate;
 
   for (Value operand : genericOp.getOperands()) {
     auto operandType = mlir::cast<mlir::RankedTensorType>(operand.getType());
@@ -417,10 +604,10 @@ analyzeOperandsAndComputeGrids(d2m::GenericOp genericOp,
         operandLayout, operandType, targetSquareGridShape, builder);
 
     // Interleaved tensors do not support virtual grids
-    bool isInterleaved = operandLayout.getMemoryLayout() ==
-                         ttcore::TensorMemoryLayout::Interleaved;
     auto [optimalGrid, isVirtualGrid] =
-        computeOptimalGrid(physShape, targetSquareGridShape, isInterleaved);
+        computeOptimalGrid(operandType, physShape, targetSquareGridShape);
+
+    optimalOperandGrids.push_back(optimalGrid);
 
     // Identify which operations need updating based on the operand type.
     if (auto streamLayout = operand.getDefiningOp<d2m::StreamLayoutOp>()) {
@@ -441,10 +628,8 @@ analyzeOperandsAndComputeGrids(d2m::GenericOp genericOp,
 
           llvm::SmallVector<int64_t> inputPhysShape = computePhysicalShape(
               inputLayout, inputType, targetSquareGridShape, builder);
-          bool isInterleaved = inputLayout.getMemoryLayout() ==
-                               ttcore::TensorMemoryLayout::Interleaved;
           auto [inputOptimalGrid, isVirtualGrid] = computeOptimalGrid(
-              inputPhysShape, targetSquareGridShape, isInterleaved);
+              inputType, inputPhysShape, targetSquareGridShape);
 
           toLayoutsToUpdate.push_back(
               {toLayoutOp, inputOptimalGrid, isVirtualGrid});
@@ -456,16 +641,28 @@ analyzeOperandsAndComputeGrids(d2m::GenericOp genericOp,
         continue;
       }
       toLayoutsToUpdate.push_back({toLayoutOp, optimalGrid, isVirtualGrid});
+    } else if (auto emptyOp = operand.getDefiningOp<d2m::EmptyOp>()) {
+      emptyOpsToUpdate.push_back({emptyOp, optimalGrid, isVirtualGrid});
     }
   }
 
-  return {toLayoutsToUpdate, streamLayoutsToUpdate};
+  // Normalize the operand grids for the generic operation - see the comment on
+  // this function for details.
+  optimalOperandGrids =
+      normalizeOperandGridsForGeneric(genericOp, optimalOperandGrids);
+
+  return {optimalOperandGrids, toLayoutsToUpdate, streamLayoutsToUpdate,
+          emptyOpsToUpdate};
 }
 
 // Phase 2: Update ToLayoutOps with their optimal grids.
 static void updateToLayoutOps(ArrayRef<ToLayoutUpdateInfo> toLayoutsToUpdate,
                               ArrayRef<int64_t> targetGridShape,
                               ArrayRef<int64_t> targetSquareGridShape) {
+  if (toLayoutsToUpdate.empty()) {
+    return;
+  }
+
   OpBuilder builder(toLayoutsToUpdate.front().op->getContext());
   for (auto &info : toLayoutsToUpdate) {
     optimizeToLayoutGrid(info.op, targetGridShape, targetSquareGridShape,
@@ -499,15 +696,30 @@ updateStreamLayoutOps(ArrayRef<StreamLayoutUpdateInfo> streamLayoutsToUpdate,
         mlir::cast<ttcore::MetalLayoutAttr>(storageType.getEncoding());
 
     llvm::SmallVector<int64_t> storageDimAlignments =
-        computeGridAwareDimAlignments(storageLayout.getLogicalShape(),
-                                      targetSquareGridShape,
-                                      storageLayout.getNormalizedIntervals());
+        ttcore::MetalLayoutAttr::computeGridAwareDimAlignments(
+            storageLayout.getLogicalShape(), targetSquareGridShape,
+            storageLayout.getNormalizedIntervals());
+
+    // If using a virtual grid, compute required forward index affine map.
+    AffineMap storageIndexMap = storageLayout.getIndexAffineMap();
+    if (info.isVirtualGrid) {
+      auto physicalGridShape = utils::findLegalPhysicalGridForVolume(
+          ttmlir::utils::volume<int64_t>(optimalGrid), targetSquareGridShape);
+      TT_assertv(!physicalGridShape.empty(),
+                 "Unable to find 2D rect that can fit virtual grid {} within "
+                 "device grid {}",
+                 ttmlir::utils::formatIterable(optimalGrid, "x"),
+                 ttmlir::utils::formatIterable(targetSquareGridShape, "x"));
+      auto [fwdMap, _] = ttmlir::d2m::utils::grids::createCoreVirtMaps(
+          builder.getContext(), optimalGrid, physicalGridShape);
+      storageIndexMap = fwdMap;
+    }
 
     auto newStorageLayout = ttcore::MetalLayoutAttr::get(
         builder.getContext(), storageLayout.getLogicalShape(),
         storageDimAlignments, storageLayout.getCollapsedIntervals(),
         storageLayout.getOobVal(), storageLayout.getMemorySpace(),
-        storageLayout.getMemoryLayout(), storageLayout.getIndexAffineMap());
+        storageLayout.getMemoryLayout(), storageIndexMap);
 
     llvm::SmallVector<int64_t> tileShape;
     if (auto tileType =
@@ -518,6 +730,23 @@ updateStreamLayoutOps(ArrayRef<StreamLayoutUpdateInfo> streamLayoutsToUpdate,
         newStorageLayout.getDeviceShape(
             optimalGrid, llvm::ArrayRef(tileShape.data(), tileShape.size()));
 
+    // The application of a grid shape to the unit grid stream storage above
+    // could result in an increase of dimAlignments, this breaks the reblock map
+    // calculation from the old unit grid storage shape to the new optimal grid
+    // storage shape (different strides & volumes). In this case, align-up the
+    // old storage shape by overwriting it with the new storage's shape on a
+    // unit grid.
+    llvm::SmallVector<int64_t> oldStorageShape(storageType.getShape());
+    if (!llvm::equal(storageLayout.getDimAlignments(),
+                     newStorageLayout.getDimAlignments())) {
+      TT_assert(
+          ttmlir::utils::volume(storageLayout.getGridShape(storageType)) == 1);
+      oldStorageShape = newStorageLayout.getDeviceShape(
+          storageLayout.getGridShape(storageType), tileShape);
+    }
+    TT_assert(ttmlir::utils::volume<int64_t>(oldStorageShape) ==
+              ttmlir::utils::volume<int64_t>(newStorageShape));
+
     builder.setInsertionPoint(storageEmpty);
     Type elementType = tileShape.empty()
                            ? storageType.getElementType()
@@ -526,10 +755,29 @@ updateStreamLayoutOps(ArrayRef<StreamLayoutUpdateInfo> streamLayoutsToUpdate,
     auto newStorageEmpty = builder.create<d2m::EmptyOp>(
         storageEmpty.getLoc(), newStorageShape, elementType, newStorageLayout);
 
+    auto outputStreamType =
+        mlir::cast<RankedTensorType>(streamLayout.getResult().getType());
+    auto outputLayout =
+        mlir::cast<ttcore::MetalLayoutAttr>(outputStreamType.getEncoding());
+    mlir::AffineMap reblockMap = ttmlir::utils::calculateReblockMap(
+        oldStorageShape, newStorageShape, builder.getContext());
+    auto newOutputIndexMap =
+        outputLayout.getIndexAffineMapOrIdentity(outputStreamType.getRank())
+            .compose(reblockMap);
+
+    auto newOutputLayout = ttcore::MetalLayoutAttr::get(
+        builder.getContext(), outputLayout.getLogicalShape(),
+        storageDimAlignments, outputLayout.getCollapsedIntervals(),
+        outputLayout.getOobVal(), outputLayout.getMemorySpace(),
+        outputLayout.getMemoryLayout(), newOutputIndexMap);
+
+    auto newStreamOutputType = RankedTensorType::get(
+        newStorageShape, outputStreamType.getElementType(), newOutputLayout);
+
     builder.setInsertionPoint(streamLayout);
     auto newStreamLayout = builder.create<d2m::StreamLayoutOp>(
-        streamLayout.getLoc(), newStorageEmpty.getType(),
-        streamLayout.getInput(), newStorageEmpty);
+        streamLayout.getLoc(), newStreamOutputType, streamLayout.getInput(),
+        newStorageEmpty);
 
     // We expect the StreamLayout to be used only by the GenericOp we're
     // optimizing. Check that all uses are either the GenericOp itself or
@@ -550,16 +798,74 @@ updateStreamLayoutOps(ArrayRef<StreamLayoutUpdateInfo> streamLayoutsToUpdate,
   }
 }
 
+static void updateEmptyOps(ArrayRef<EmptyUpdateInfo> emptyOpsToUpdate,
+                           ArrayRef<int64_t> targetGridShape,
+                           ArrayRef<int64_t> targetSquareGridShape) {
+  if (emptyOpsToUpdate.empty()) {
+    return;
+  }
+
+  OpBuilder builder(emptyOpsToUpdate.front().op->getContext());
+  for (auto &info : emptyOpsToUpdate) {
+    EmptyOp emptyOp = info.op;
+    auto emptyType =
+        mlir::cast<mlir::RankedTensorType>(emptyOp.getResult().getType());
+    RankedTensorType newTensorType =
+        tensorWithOptimalGrid(emptyType, targetGridShape, targetSquareGridShape,
+                              info.grid, info.isVirtualGrid, builder);
+    builder.setInsertionPoint(info.op);
+    auto newEmptyOp =
+        builder.create<d2m::EmptyOp>(emptyOp.getLoc(), newTensorType);
+    emptyOp.getResult().replaceAllUsesWith(newEmptyOp.getResult());
+    emptyOp.erase();
+  }
+}
+
 // Phase 4: Recreate the d2m.generic with updated operands.
 // After updating all ToLayout and StreamLayout ops, the generic's operands
 // now have new types with optimized grids. We must recreate the generic to
 // reflect these type changes, including updating the region body and any
 // nested linalg.generic result types.
-static void recreateGenericOp(d2m::GenericOp genericOp) {
-  OpBuilder builder(genericOp->getContext());
+static void
+recreateGenericOp(d2m::GenericOp genericOp,
+                  ArrayRef<llvm::SmallVector<int64_t>> optimalOperandGrids) {
+  if (optimalOperandGrids.empty()) {
+    return;
+  }
+
+  TT_assert(optimalOperandGrids.size() == genericOp.getNumOperands());
+
+  OpBuilder builder(genericOp);
   llvm::SmallVector<Value> newOperands;
-  for (Value operand : genericOp.getOperands()) {
-    newOperands.push_back(operand);
+
+  for (const auto &[optimalGrid, operand] :
+       llvm::zip(optimalOperandGrids, genericOp->getOpOperands())) {
+
+    auto definingView = operand.get().getDefiningOp<d2m::ViewLayoutOp>();
+    if (!definingView) {
+      newOperands.push_back(operand.get());
+      continue;
+    }
+
+    if (genericOp.isDpsInit(&operand) && definingView) {
+      // This is a workaround to avoid type checking errors during/after
+      // canonicalization.  There is an offline proposal being discussed to
+      // address this more holistically.  The short of it is that we need to
+      // just reach through the view to get to the original to_layout operand so
+      // that view_layout folding doesn't need to be applied in the first place.
+      // View layout folding can cause the index_map inside of the metal_layout
+      // to differ from the generic op's result type, leading to type-checking
+      // errors.
+      newOperands.push_back(definingView.getInput());
+      continue;
+    }
+
+    auto tensorType =
+        mlir::cast<mlir::RankedTensorType>(operand.get().getType());
+    auto viewTensorType = utils::reblockTensor(tensorType, optimalGrid);
+    auto view = builder.create<d2m::ViewLayoutOp>(
+        genericOp.getLoc(), viewTensorType, operand.get());
+    newOperands.push_back(view.getResult());
   }
 
   {
@@ -572,12 +878,20 @@ static void recreateGenericOp(d2m::GenericOp genericOp) {
 
     Region &oldRegion = genericOp.getRegion(0);
 
-    builder.setInsertionPoint(genericOp);
     auto newGenericOp = builder.create<d2m::GenericOp>(
         genericOp.getLoc(), newInputs, newOutputs, genericOp.getIndexingMaps(),
         genericOp.getIteratorTypes(),
         [&](OpBuilder &b, Location loc, ValueRange blockArgs) {
           IRMapping mapping;
+
+          // Map old operands to new operands for ops that capture external
+          // values (e.g., DMAs that reference views outside the region).
+          for (auto [oldOp, newOp] :
+               llvm::zip(genericOp.getOperands(), newOperands)) {
+            mapping.map(oldOp, newOp);
+          }
+
+          // Map block arguments.
           Block &oldBlock = oldRegion.front();
           for (auto [oldArg, newArg] :
                llvm::zip(oldBlock.getArguments(), blockArgs)) {
@@ -589,7 +903,51 @@ static void recreateGenericOp(d2m::GenericOp genericOp) {
             // For nested linalg.generic ops, update result types to match the
             // new output operand types (which have changed due to grid
             // updates).
-            if (llvm::isa<DestinationStyleOpInterface>(clonedOp)) {
+            if (auto remoteLoadOp =
+                    llvm::dyn_cast<d2m::RemoteLoadOp>(clonedOp)) {
+              // RemoteLoadOp must be in implicit form at this point in the
+              // pipeline. GridSelection runs before conversion to explicit CB
+              // form.
+              TT_assertv(
+                  remoteLoadOp.isImplicitForm(),
+                  "RemoteLoadOp must be in implicit form during GridSelection");
+
+              // Result exists - get shard shape from the remote tensor.
+              // GridSelection operates in tensor space (before bufferization).
+              auto tensorType = mlir::cast<RankedTensorType>(
+                  remoteLoadOp.getMemref().getType());
+              auto deviceLayout =
+                  ttcore::getDeviceLayout(remoteLoadOp.getMemref());
+              if (deviceLayout) {
+                auto shardShape = deviceLayout.getShardShape(tensorType);
+                auto elementType = tensorType.getElementType();
+                auto shardType = RankedTensorType::get(shardShape, elementType);
+                remoteLoadOp.getResult().setType(shardType);
+
+                // Also update the localBuffer's defining operation's result
+                // type to match the shard shape.
+                Value localBuffer = remoteLoadOp.getLocalBuffer();
+                if (localBuffer) {
+                  if (auto *defOp = localBuffer.getDefiningOp()) {
+                    if (defOp->getNumResults() == 1) {
+                      defOp->getResult(0).setType(shardType);
+                    }
+                  }
+                }
+              }
+            } else if (auto remoteStoreOp =
+                           llvm::dyn_cast<d2m::RemoteStoreOp>(clonedOp)) {
+              // RemoteStoreOp must have result form at this point in the
+              // pipeline. GridSelection runs before conversion to explicit CB
+              // form.
+              TT_assertv(
+                  remoteStoreOp.hasResultForm(),
+                  "RemoteStoreOp must have result form during GridSelection");
+
+              auto tensorType = mlir::cast<RankedTensorType>(
+                  remoteStoreOp.getMemref().getType());
+              remoteStoreOp.getResult().setType(tensorType);
+            } else if (llvm::isa<DestinationStyleOpInterface>(clonedOp)) {
               auto numInputs = clonedOp->getAttrOfType<mlir::DenseI32ArrayAttr>(
                   "operandSegmentSizes");
               if (numInputs && numInputs.size() >= 2) {
@@ -604,12 +962,46 @@ static void recreateGenericOp(d2m::GenericOp genericOp) {
                   clonedOp->getResult(i).setType(outputOperandType);
                 }
               }
-            } else if (llvm::isa<d2m::WaitOp, d2m::ReserveOp>(clonedOp)) {
-              assert(clonedOp->getNumOperands() == 1);
-              assert(clonedOp->getNumResults() == 1);
-              clonedOp->getResult(0).setType(
-                  mlir::cast<d2m::CBType>(clonedOp->getOperand(0).getType())
-                      .getUnderlying());
+            } else if (auto tensorEmptyOp =
+                           llvm::dyn_cast<mlir::tensor::EmptyOp>(clonedOp)) {
+              // Update tensor.empty result type to match the associated operand
+              // CB Use the original operation (&op) to find the associated
+              // operand and CB from the old generic op.
+              if (auto originalEmptyOp =
+                      mlir::dyn_cast<mlir::tensor::EmptyOp>(&op)) {
+                Value associatedOperand =
+                    d2m::GenericOp::findAssocOperand(originalEmptyOp);
+                if (associatedOperand) {
+                  // Find the CB block argument associated with this operand in
+                  // the old generic.
+                  Value oldCB = d2m::GenericOp::findAssocCBByOperand(
+                      &op, associatedOperand);
+                  if (oldCB) {
+                    // Find the index of the old CB in the old block arguments
+                    auto oldBlockArgs = oldBlock.getArguments();
+                    unsigned cbIndex = UINT_MAX;
+                    for (unsigned i = 0; i < oldBlockArgs.size(); ++i) {
+                      if (oldBlockArgs[i] == oldCB) {
+                        cbIndex = i;
+                        break;
+                      }
+                    }
+                    // Use the index to get the new CB from blockArgs
+                    if (cbIndex != UINT_MAX && cbIndex < blockArgs.size()) {
+                      Value newCB = blockArgs[cbIndex];
+                      // Extract the tensor type from the CB type
+                      if (auto cbType =
+                              mlir::dyn_cast<d2m::CBType>(newCB.getType())) {
+                        auto underlyingType = cbType.getUnderlying();
+                        if (auto tensorType = mlir::dyn_cast<RankedTensorType>(
+                                underlyingType)) {
+                          tensorEmptyOp.getResult().setType(tensorType);
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         },
@@ -625,8 +1017,100 @@ static bool hasTTNNOperands(d2m::GenericOp genericOp) {
     if (operand.getDefiningOp<ttir::TTNNMetalLayoutCastOp>()) {
       return true;
     }
+    // Check if view operand's input is the result of a TTNNMetalLayoutCastOp.
+    if (auto view = operand.getDefiningOp<d2m::ViewLayoutOp>();
+        view && view.getInput().getDefiningOp<ttir::TTNNMetalLayoutCastOp>()) {
+      return true;
+    }
   }
   return false;
+}
+
+// Computes the expected TTNN generic output grid shape for the given tensor.
+static llvm::SmallVector<llvm::SmallVector<int64_t>>
+computeTTNNGenericGridShapes(GenericOp genericOp,
+                             ArrayRef<int64_t> targetSquareGridShape) {
+
+  auto optimalOperandGrids =
+      llvm::SmallVector<llvm::SmallVector<int64_t>>(genericOp.getNumOperands());
+
+  // Determine dim size constraints based on L1 operands. L1 operands are
+  // assumed fixed and already legal; DRAM operand streams are aligned to match
+  // L1 shapes.
+  auto maybeConstrainedDims = genericOp.computeGridDimConstraints(
+      [&](ttcore::MetalLayoutAttr baseMetalLayout, bool isOutputOperand) {
+        return baseMetalLayout.getMemorySpace() ==
+               ttcore::MemorySpace::DeviceL1;
+      });
+  // this should be guaranteed if GenericOp verification is working.
+  TT_assertv(maybeConstrainedDims.has_value(),
+             "GenericOp dim constraints are cannot be satisfied.");
+  auto constrainedDims = maybeConstrainedDims.value();
+
+  auto indexingMaps = genericOp.getIndexingMapsValue();
+  auto getConstrainedDims = [&](int64_t operandIdx) {
+    return indexingMaps[operandIdx].compose(constrainedDims);
+  };
+  auto allDimsConstrained = [&](int64_t operandIdx) {
+    return llvm::all_of(getConstrainedDims(operandIdx),
+                        [](int64_t dim) { return dim != 0; });
+  };
+
+  // Set all grid shapes according to constraints
+  OpBuilder builder(genericOp->getContext());
+  for (auto [operandIdx, operand] : llvm::enumerate(genericOp.getOperands())) {
+
+    auto constrainedDims = getConstrainedDims(operandIdx);
+    // if all dims are constrained, use the constrained dims.
+    if (allDimsConstrained(operandIdx)) {
+      optimalOperandGrids[operandIdx] = getConstrainedDims(operandIdx);
+    } else {
+      // if not all dims are constrained, shard to an optimal grid.
+      auto metalTensorType =
+          mlir::cast<mlir::RankedTensorType>(operand.getType());
+      auto baseMetalLayout =
+          mlir::cast<ttcore::MetalLayoutAttr>(metalTensorType.getEncoding());
+      auto constrainedDims = getConstrainedDims(operandIdx);
+
+      // Compute constrained target grid shape as min of targetSquareGridShape
+      // and constrainedDims (if constrainedDim > 0), else use
+      // targetSquareGridShape.
+      llvm::SmallVector<int64_t> constrainedTargetGridShape =
+          llvm::to_vector(targetSquareGridShape);
+      if (constrainedDims.size() == targetSquareGridShape.size()) {
+        for (size_t i = 0; i < targetSquareGridShape.size(); ++i) {
+          if (constrainedDims[i] > 0) {
+            constrainedTargetGridShape[i] =
+                std::min(constrainedDims[i], targetSquareGridShape[i]);
+          }
+        }
+      }
+
+      auto physicalShape =
+          computePhysicalShape(baseMetalLayout, metalTensorType,
+                               constrainedTargetGridShape, builder);
+      optimalOperandGrids[operandIdx] =
+          computeOptimalGrid(metalTensorType, physicalShape,
+                             constrainedTargetGridShape)
+              .first;
+    }
+  }
+
+  return optimalOperandGrids;
+}
+
+// Finds and erases all unit reblocking views inserted by TTIRToD2M,
+// passing each view's input as the new operands.
+static void eraseUnitGridReblockingViews(d2m::GenericOp genericOp) {
+  // Use vector here to avoid invalidating iterator with erasures.
+  auto operands = llvm::to_vector(genericOp.getOperands());
+  for (Value operand : operands) {
+    if (auto viewOp = operand.getDefiningOp<d2m::ViewLayoutOp>()) {
+      auto originalOperand = viewOp.getInput();
+      viewOp.getResult().replaceAllUsesWith(originalOperand);
+      viewOp.erase();
+    }
+  }
 }
 
 // TTNN DRAM interleaved tensors are represented as having a 1x1 grid. This
@@ -654,10 +1138,17 @@ static bool hasTTNNOperands(d2m::GenericOp genericOp) {
 // 3. A storage tensor required by the stream_layout op to represent the
 // mapping of tensor 1 to tensor 2. This tensor has the inferred grid and L1
 // memory space.
-static void insertTTNNDRAMStreams(d2m::GenericOp genericOp,
-                                  ArrayRef<int64_t> targetSquareGridShape) {
+static llvm::SmallVector<llvm::SmallVector<int64_t>>
+insertTTNNDRAMStreams(d2m::GenericOp genericOp,
+                      ArrayRef<int64_t> targetSquareGridShape) {
+
+  eraseUnitGridReblockingViews(genericOp);
+
+  auto optimalOperandGrids =
+      computeTTNNGenericGridShapes(genericOp, targetSquareGridShape);
+
   OpBuilder builder(genericOp->getContext());
-  for (Value operand : genericOp.getOperands()) {
+  for (auto [operandIdx, operand] : llvm::enumerate(genericOp.getOperands())) {
     auto metalTensor = mlir::cast<mlir::RankedTensorType>(operand.getType());
     auto baseMetalLayout =
         mlir::cast<ttcore::MetalLayoutAttr>(metalTensor.getEncoding());
@@ -690,21 +1181,17 @@ static void insertTTNNDRAMStreams(d2m::GenericOp genericOp,
         baseMetalLayout.getDeviceShape(unitGridShape,
                                        ttcore::TileType::getDefaultShape());
 
-    bool isInterleaved = baseMetalLayout.getMemoryLayout() ==
-                         ttcore::TensorMemoryLayout::Interleaved;
-    auto [workerGrid, _] = computeOptimalGrid(
-        unshardedShape, targetSquareGridShape, isInterleaved);
     llvm::SmallVector<int64_t> fakeShardedShape =
-        baseMetalLayout.getDeviceShape(workerGrid,
+        baseMetalLayout.getDeviceShape(optimalOperandGrids[operandIdx],
                                        ttcore::TileType::getDefaultShape());
 
     auto streamOutputLayout = ttcore::MetalLayoutAttr::get(
         builder.getContext(), baseMetalLayout.getLogicalShape(),
-        baseMetalLayout.getDimAlignments(),
-        baseMetalLayout.getCollapsedIntervals(), baseMetalLayout.getOobVal(),
-        ttcore::MemorySpace::DeviceDRAM,
+        baseMetalLayout.getOobVal(), ttcore::MemorySpace::DeviceDRAM,
         ttcore::TensorMemoryLayout::Interleaved,
-        mlir::tt::d2m::utils::calculateReblockMap(
+        baseMetalLayout.getCollapsedIntervals(),
+        baseMetalLayout.getDimAlignments(),
+        ttmlir::utils::calculateReblockMap(
             unShardedShapeWithGrid, fakeShardedShape, builder.getContext()));
 
     auto streamOutputTensor = mlir::RankedTensorType::get(
@@ -727,6 +1214,13 @@ static void insertTTNNDRAMStreams(d2m::GenericOp genericOp,
         castOp.getLoc(), streamOutputTensor, castOp.getResult(), storageOp);
     castOp.getResult().replaceAllUsesExcept(streamOp.getResult(), streamOp);
   }
+
+  TT_assertv(llvm::all_of(optimalOperandGrids,
+                          [](const llvm::SmallVector<int64_t> &grid) {
+                            return !grid.empty();
+                          }),
+             "Optimal grids must be populated for all operands.");
+  return optimalOperandGrids;
 }
 
 // Assign optimized grids to all ToLayoutOps feeding into a GenericOp by
@@ -735,29 +1229,29 @@ static void insertTTNNDRAMStreams(d2m::GenericOp genericOp,
 static void assignGrids(d2m::GenericOp genericOp,
                         ArrayRef<int64_t> targetGridShape,
                         ArrayRef<int64_t> targetSquareGridShape) {
+  llvm::SmallVector<llvm::SmallVector<int64_t>> optimalOperandGrids;
   if (!hasTTNNOperands(genericOp)) {
-    auto [toLayoutsToUpdate, streamLayoutsToUpdate] =
+    llvm::SmallVector<ToLayoutUpdateInfo> toLayoutsToUpdate;
+    llvm::SmallVector<StreamLayoutUpdateInfo> streamLayoutsToUpdate;
+    llvm::SmallVector<EmptyUpdateInfo> emptyOpsToUpdate;
+    std::tie(optimalOperandGrids, toLayoutsToUpdate, streamLayoutsToUpdate,
+             emptyOpsToUpdate) =
         analyzeOperandsAndComputeGrids(genericOp, targetGridShape,
                                        targetSquareGridShape);
 
-    if (toLayoutsToUpdate.empty() && streamLayoutsToUpdate.empty()) {
-      return;
-    }
+    updateToLayoutOps(toLayoutsToUpdate, targetGridShape,
+                      targetSquareGridShape);
 
-    if (!toLayoutsToUpdate.empty()) {
-      updateToLayoutOps(toLayoutsToUpdate, targetGridShape,
-                        targetSquareGridShape);
-    }
+    updateStreamLayoutOps(streamLayoutsToUpdate, targetSquareGridShape,
+                          genericOp);
 
-    if (!streamLayoutsToUpdate.empty()) {
-      updateStreamLayoutOps(streamLayoutsToUpdate, targetSquareGridShape,
-                            genericOp);
-    }
+    updateEmptyOps(emptyOpsToUpdate, targetGridShape, targetSquareGridShape);
   } else {
-    insertTTNNDRAMStreams(genericOp, targetSquareGridShape);
+    optimalOperandGrids =
+        insertTTNNDRAMStreams(genericOp, targetSquareGridShape);
   }
 
-  recreateGenericOp(genericOp);
+  recreateGenericOp(genericOp, optimalOperandGrids);
 }
 
 // ----------------------------------------------------------------------------

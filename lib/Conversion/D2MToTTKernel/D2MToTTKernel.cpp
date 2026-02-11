@@ -8,12 +8,14 @@
 #include "ttmlir/Dialect/D2M/Analysis/CBProducerConsumer.h"
 #include "ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.h"
 #include "ttmlir/Dialect/D2M/IR/D2MOpsInterfaces.h"
-#include "ttmlir/Dialect/D2M/IR/D2MTraits.h"
 #include "ttmlir/Dialect/TTCore/IR/Utils.h"
 #include "ttmlir/Dialect/TTKernel/IR/TTKernelOps.h"
 #include "ttmlir/Utils.h"
 
+#include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/ViewLikeInterfaceUtils.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -49,21 +51,17 @@ static std::pair<Value, Value>
 getVirtualCoordsFromLogicalCoords(OpBuilder &rewriter, Location loc,
                                   ttcore::ChipDescAttr chipDesc,
                                   ValueRange dstCoreIndex) {
-  auto offset = chipDesc.getCoordTranslationOffsets();
-
-  return {rewriter
-              .create<arith::AddIOp>(dstCoreIndex[0].getLoc(), dstCoreIndex[0],
-                                     index(rewriter, loc, offset[0]))
-              .getResult(),
-          rewriter
-              .create<arith::AddIOp>(dstCoreIndex[1].getLoc(), dstCoreIndex[1],
-                                     index(rewriter, loc, offset[1]))
-              .getResult()};
+  Value virtY = rewriter.create<ttkernel::ConvertLogicalYToTranslatedOp>(
+      dstCoreIndex[0].getLoc(), dstCoreIndex[0].getType(), dstCoreIndex[0]);
+  Value virtX = rewriter.create<ttkernel::ConvertLogicalXToTranslatedOp>(
+      dstCoreIndex[1].getLoc(), dstCoreIndex[1].getType(), dstCoreIndex[1]);
+  return {virtY, virtX};
 }
 
 static std::pair<Value, Value> getMcastEndCoords(PatternRewriter &rewriter,
-                                                 Location loc, Value &nocStartY,
-                                                 Value &nocStartX,
+                                                 Location loc,
+                                                 const Value &nocStartY,
+                                                 const Value &nocStartX,
                                                  OperandRange mcastShape) {
   return {rewriter.create<arith::SubIOp>(
               nocStartY.getLoc(),
@@ -99,6 +97,12 @@ static Value getCB(ConversionPatternRewriter &rewriter, Value cb) {
   llvm_unreachable("Expected load or subview op");
 }
 
+// Get DST index from where a compute op result is stored.
+// Handles both affine.store and memref.store.
+// When a value has multiple stores to different DST memrefs (due to value
+// reuse across DST regions after LICM), we prefer stores in the same block
+// as the defining op. This ensures we get the DST index for the correct
+// allocation context.
 static Value getDstIdxFromResult(Value d2mOpResult) {
   memref::StoreOp storeOp;
   for (Operation *op : d2mOpResult.getUsers()) {
@@ -153,28 +157,86 @@ static Value getOutCB(ConversionPatternRewriter &rewriter, Operation *op) {
   return getInOrOutCB<memref::StoreOp>(rewriter, op);
 }
 
+// Check if an operand comes from DST.
+static bool operandFromDst(Value operand) {
+  if (auto affineLoad = operand.getDefiningOp<affine::AffineLoadOp>()) {
+    return ttcore::getMemorySpace(affineLoad.getMemRef()) ==
+           ttcore::MemorySpace::RegisterDst;
+  }
+  if (auto memrefLoad = operand.getDefiningOp<memref::LoadOp>()) {
+    return ttcore::getMemorySpace(memrefLoad.getMemRef()) ==
+           ttcore::MemorySpace::RegisterDst;
+  }
+  return false;
+}
+
 static void setInsertionPointAfterOperands(OpBuilder &rewriter,
                                            llvm::ArrayRef<Value> operands,
                                            bool allowHoisting) {
   Operation *latestDefOp = nullptr;
+  Block *currentBlock = rewriter.getInsertionBlock();
+
   for (Value operand : operands) {
     Operation *definingOp = operand.getDefiningOp();
-    if (!latestDefOp ||
-        (definingOp && !definingOp->isBeforeInBlock(latestDefOp))) {
+    if (!definingOp) {
+      continue;
+    }
+
+    bool inCurrentBlock = (definingOp->getBlock() == currentBlock);
+
+    if (!allowHoisting && !inCurrentBlock) {
+      continue;
+    }
+
+    if (!latestDefOp) {
+      latestDefOp = definingOp;
+    } else if (latestDefOp->getBlock() == definingOp->getBlock()) {
+      if (!definingOp->isBeforeInBlock(latestDefOp)) {
+        latestDefOp = definingOp;
+      }
+    } else if (inCurrentBlock) {
       latestDefOp = definingOp;
     }
   }
 
-  assert(latestDefOp != nullptr);
+  if (!latestDefOp) {
+    return;
+  }
 
-  // Only move the insertion point if we're pushing it downward in the
-  // topological order.
-  auto currentInsertionPoint = rewriter.getInsertionPoint();
-  if (allowHoisting ||
-      (latestDefOp->getBlock() == currentInsertionPoint->getBlock() &&
-       currentInsertionPoint->isBeforeInBlock(latestDefOp))) {
+  if (latestDefOp->getBlock() == currentBlock) {
+    auto currentInsertionPoint = rewriter.getInsertionPoint();
+    if (allowHoisting || currentInsertionPoint->isBeforeInBlock(latestDefOp)) {
+      rewriter.setInsertionPointAfter(latestDefOp);
+    }
+  } else {
+    // Hoist to outer block (only reachable when allowHoisting=true)
     rewriter.setInsertionPointAfter(latestDefOp);
   }
+}
+
+static void setInsertionPointToFuncStart(OpBuilder &rewriter,
+                                         func::FuncOp func) {
+  Block &entry = func.getBody().front();
+  Operation *firstLoop = nullptr;
+
+  for (Operation &entryOp : entry) {
+    if (isa<scf::ForOp>(entryOp)) {
+      firstLoop = &entryOp;
+      break;
+    }
+  }
+
+  if (firstLoop) {
+    rewriter.setInsertionPoint(firstLoop);
+  } else {
+    rewriter.setInsertionPointToEnd(&entry);
+  }
+}
+
+static bool hasMatmulInit(func::FuncOp func) {
+  return llvm::any_of(func.getBody().front(), [](Operation &op) {
+    return isa<ttkernel::MatmulInitOp>(op);
+  });
 }
 
 } // namespace
@@ -249,6 +311,33 @@ public:
 };
 } // namespace
 
+// Helper to compute linear index from multi-dimensional indices.
+// For shape <d0, d1, d2, ...> and indices [i0, i1, i2, ...]:
+// linear = i0 * (d1*d2*...) + i1 * (d2*d3*...) + ... + i_last.
+static Value computeLinearIndex(Location loc, ArrayRef<int64_t> shape,
+                                ValueRange indices,
+                                ConversionPatternRewriter &rewriter) {
+  if (indices.size() == 1) {
+    return indices.front();
+  }
+
+  Value linearIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+  for (size_t i = 0; i < indices.size(); ++i) {
+    int64_t stride = 1;
+    for (size_t j = i + 1; j < shape.size(); ++j) {
+      stride *= shape[j];
+    }
+
+    Value contribution = indices[i];
+    if (stride != 1) {
+      auto strideVal = rewriter.create<arith::ConstantIndexOp>(loc, stride);
+      contribution = rewriter.create<arith::MulIOp>(loc, indices[i], strideVal);
+    }
+    linearIdx = rewriter.create<arith::AddIOp>(loc, linearIdx, contribution);
+  }
+  return linearIdx;
+}
+
 namespace {
 class MemrefLoadRewriter : public OpConversionPattern<memref::LoadOp> {
 public:
@@ -257,9 +346,12 @@ public:
   LogicalResult
   matchAndRewrite(memref::LoadOp op, memref::LoadOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
-    assert(adaptor.getIndices().size() == 1 &&
-           "Expected single index in load op, failing.");
-    rewriter.replaceOp(op, adaptor.getIndices().front());
+    // For DST loads, the indices give us the DST slot.
+    // For multi-index accesses (e.g., memref<4x1x1x...>), compute linear index.
+    Value linearIdx =
+        computeLinearIndex(op.getLoc(), op.getMemRefType().getShape(),
+                           adaptor.getIndices(), rewriter);
+    rewriter.replaceOp(op, linearIdx);
     return success();
   };
 };
@@ -273,10 +365,22 @@ public:
   static LogicalResult lowerCopyTile(memref::LoadOp load, memref::StoreOp store,
                                      memref::StoreOpAdaptor adaptor,
                                      ConversionPatternRewriter &rewriter) {
-    assert(adaptor.getIndices().size() == 1);
     auto cb = rewriter.getRemappedValue(load.getMemref());
     auto cbIndex = adaptor.getValue();
-    auto dstIndex = adaptor.getIndices().front();
+    auto dstIndex =
+        computeLinearIndex(store.getLoc(), store.getMemRefType().getShape(),
+                           adaptor.getIndices(), rewriter);
+
+    auto inCB = getInCB(rewriter, store);
+    auto outCB = getOutCB(rewriter, store);
+
+    auto insertionPoint = rewriter.getInsertionPoint();
+    rewriter.setInsertionPointToStart(rewriter.getInsertionBlock());
+    setInsertionPointAfterOperands(rewriter, {inCB, outCB},
+                                   /*allowHoisting*/ true);
+    rewriter.create<ttkernel::InitSFPUOp>(store.getLoc(), inCB, outCB);
+    rewriter.setInsertionPoint(insertionPoint->getBlock(), insertionPoint);
+
     rewriter.create<ttkernel::CopyTileInitOp>(store.getLoc(), cb);
     rewriter.replaceOpWithNewOp<ttkernel::CopyTileOp>(store, cb, cbIndex,
                                                       dstIndex);
@@ -286,10 +390,11 @@ public:
   static LogicalResult lowerPackTile(memref::StoreOp store,
                                      memref::StoreOpAdaptor adaptor,
                                      ConversionPatternRewriter &rewriter) {
-    assert(adaptor.getIndices().size() == 1);
     auto dst = adaptor.getValue();
     auto cb = adaptor.getMemref();
-    auto storeIdx = adaptor.getIndices().front();
+    auto storeIdx =
+        computeLinearIndex(store.getLoc(), store.getMemRefType().getShape(),
+                           adaptor.getIndices(), rewriter);
     rewriter.replaceOpWithNewOp<ttkernel::PackTileOp>(
         store, dst, cb, storeIdx, rewriter.getBoolAttr(true));
     return success();
@@ -315,8 +420,12 @@ public:
     bool storeToDst = ttcore::getMemorySpace(op.getMemRef()) ==
                       ttcore::MemorySpace::RegisterDst;
 
-    if (load && storeToDst) {
-      // If we are coming from a load, then we are a copy tile. Pattern:
+    // Check if the load is from L1 (CB), not from DST.
+    bool loadFromL1 = load && ttcore::getMemorySpace(load.getMemRef()) ==
+                                  ttcore::MemorySpace::DeviceL1;
+
+    if (loadFromL1 && storeToDst) {
+      // If we are coming from a load from L1, then we are a copy tile. Pattern:
       //    %0 = memref.load %arg0, %c0 : memref<1x!tt.tile, l1>
       //    tt.store %0, %arg1, %c0 : memref<1x!tt.tile, dst>
       // OR with dst reinterpret cast:
@@ -348,28 +457,39 @@ struct OpMap {};
 // clang-format off
 using ComputeOpMap = OpMap<
   // FPU.
+  std::pair<d2m::TileBcastOp,       std::pair<ttkernel::UnaryBcastInitOp,          ttkernel::UnaryBcastTileOp>>,
   std::pair<d2m::TileMatmulOp,      std::pair<ttkernel::MatmulInitOp,              ttkernel::MatmulTilesOp>>,
   std::pair<d2m::TileMatmulBlockOp, std::pair<ttkernel::MatmulBlockInitOp,         ttkernel::ExperimentalMatmulBlockOp>>,
+
+  // Reductions FPU
+  std::pair<d2m::TileReduceSumOp,   std::pair<ttkernel::ComputeKernelHWStartupOp,  ttkernel::ReduceTileOp>>,
+  std::pair<d2m::TileReduceMaxOp,   std::pair<ttkernel::ComputeKernelHWStartupOp,  ttkernel::ReduceTileOp>>,
 
   // Elementwise SFPU Unary.
   std::pair<d2m::TileAbsOp,         std::pair<ttkernel::AbsTileInitOp,             ttkernel::AbsTileOp>>,
   std::pair<d2m::TileBitwiseNotOp,  std::pair<ttkernel::BitwiseNotTileInitOp,      ttkernel::BitwiseNotTileOp>>,
   std::pair<d2m::TileCeilOp,        std::pair<ttkernel::RoundingTileInitOp,        ttkernel::CeilTileOp>>,
+  std::pair<d2m::TileClampScalarOp, std::pair<ttkernel::ClampScalarTileInitOp,     ttkernel::ClampScalarTileOp>>,
   std::pair<d2m::TileCosOp,         std::pair<ttkernel::CosTileInitOp,             ttkernel::CosTileOp>>,
+  std::pair<d2m::TileErfOp,         std::pair<ttkernel::ErfTileInitOp,             ttkernel::ErfTileOp>>,
+  std::pair<d2m::TileErfcOp,        std::pair<ttkernel::ErfcTileInitOp,            ttkernel::ErfcTileOp>>,
   std::pair<d2m::TileExpOp,         std::pair<ttkernel::ExpTileInitOp,             ttkernel::ExpTileOp>>,
   std::pair<d2m::TileFloorOp,       std::pair<ttkernel::RoundingTileInitOp,        ttkernel::FloorTileOp>>,
   std::pair<d2m::TileGeluOp,        std::pair<ttkernel::GeluTileInitOp,            ttkernel::GeluTileOp>>,
+  std::pair<d2m::TileHardsigmoidOp, std::pair<ttkernel::HardsigmoidTileInitOp,     ttkernel::HardsigmoidTileOp>>,
   std::pair<d2m::TileLogOp,         std::pair<ttkernel::LogTileInitOp,             ttkernel::LogTileOp>>,
   std::pair<d2m::TileLogicalNotOp,  std::pair<ttkernel::LogicalNotUnaryTileInitOp, ttkernel::LogicalNotUnaryTileOp>>,
   std::pair<d2m::TileNegativeOp,    std::pair<ttkernel::NegativeTileInitOp,        ttkernel::NegativeTileOp>>,
   std::pair<d2m::TileRecipOp,       std::pair<ttkernel::RecipTileInitOp,           ttkernel::RecipTileOp>>,
   std::pair<d2m::TileReluOp,        std::pair<ttkernel::ReluTileInitOp,            ttkernel::ReluTileOp>>,
   std::pair<d2m::TileRsqrtOp,       std::pair<ttkernel::RsqrtTileInitOp,           ttkernel::RsqrtTileOp>>,
+  std::pair<d2m::TileSignOp,        std::pair<ttkernel::SignTileInitOp,            ttkernel::SignTileOp>>,
   std::pair<d2m::TileSqrtOp,        std::pair<ttkernel::SqrtTileInitOp,            ttkernel::SqrtTileOp>>,
   std::pair<d2m::TileSigmoidOp,     std::pair<ttkernel::SigmoidTileInitOp,         ttkernel::SigmoidTileOp>>,
   std::pair<d2m::TileSiluOp,        std::pair<ttkernel::SiluTileInitOp,            ttkernel::SiluTileOp>>,
   std::pair<d2m::TileSinOp,         std::pair<ttkernel::SinTileInitOp,             ttkernel::SinTileOp>>,
   std::pair<d2m::TileTanOp,         std::pair<ttkernel::TanTileInitOp,             ttkernel::TanTileOp>>,
+  std::pair<d2m::TileTanhOp,        std::pair<ttkernel::TanhTileInitOp,            ttkernel::TanhTileOp>>,
   std::pair<d2m::TileEqzOp,         std::pair<ttkernel::EqzTileInitOp,             ttkernel::EqzTileOp>>,
   std::pair<d2m::TileNezOp,         std::pair<ttkernel::NezTileInitOp,             ttkernel::NezTileOp>>,
   std::pair<d2m::TileGtzOp,         std::pair<ttkernel::GtzTileInitOp,             ttkernel::GtzTileOp>>,
@@ -378,17 +498,22 @@ using ComputeOpMap = OpMap<
   std::pair<d2m::TileLezOp,         std::pair<ttkernel::LezTileInitOp,             ttkernel::LezTileOp>>,
   std::pair<d2m::TileTypecastOp,    std::pair<ttkernel::TypecastTileInitOp,        ttkernel::TypecastTileOp>>,
 
-  // Elementwise SFPU Binary.
+  // Elementwise FPU Binary with SFPU fallback.
   std::pair<d2m::TileAddOp,         std::pair<ttkernel::AddBinaryTilesInitOp,      ttkernel::AddBinaryTilesOp>>,
-  std::pair<d2m::TileDivOp,         std::pair<ttkernel::DivBinaryTilesInitOp,      ttkernel::DivBinaryTilesOp>>,
-  std::pair<d2m::TileMaximumOp,     std::pair<ttkernel::MaxTilesInitOp,            ttkernel::MaxTilesOp>>,
-  std::pair<d2m::TileMulOp,         std::pair<ttkernel::MulBinaryTilesInitOp,      ttkernel::MulBinaryTilesOp>>,
-  std::pair<d2m::TilePowOp,         std::pair<ttkernel::PowBinaryTilesInitOp,      ttkernel::PowBinaryTilesOp>>,
   std::pair<d2m::TileSubOp,         std::pair<ttkernel::SubBinaryTilesInitOp,      ttkernel::SubBinaryTilesOp>>,
+  std::pair<d2m::TileMulOp,         std::pair<ttkernel::MulBinaryTilesInitOp,      ttkernel::MulBinaryTilesOp>>,
 
-  // Reductions FPU
-  std::pair<d2m::TileReduceSumOp,   std::pair<ttkernel::ComputeKernelHWStartupOp, ttkernel::ReduceTileOp>>,
-  std::pair<d2m::TileReduceMaxOp,   std::pair<ttkernel::ComputeKernelHWStartupOp, ttkernel::ReduceTileOp>>
+  // Elementwise SFPU Binary.
+  std::pair<d2m::TileBitwiseAndOp,  std::pair<ttkernel::BinaryBitwiseTileInitOp,   ttkernel::BitwiseAndBinaryTilesOp>>,
+  std::pair<d2m::TileBitwiseOrOp,   std::pair<ttkernel::BinaryBitwiseTileInitOp,   ttkernel::BitwiseOrBinaryTilesOp>>,
+  std::pair<d2m::TileBitwiseXorOp,  std::pair<ttkernel::BinaryBitwiseTileInitOp,   ttkernel::BitwiseXorBinaryTilesOp>>,
+  std::pair<d2m::TileDivOp,         std::pair<ttkernel::DivBinaryTilesInitOp,      ttkernel::DivBinaryTilesOp>>,
+  std::pair<d2m::TileMaximumOp,     std::pair<ttkernel::BinaryMaxTileInitOp,       ttkernel::BinaryMaxTileOp>>,
+  std::pair<d2m::TileMinimumOp,     std::pair<ttkernel::BinaryMinTileInitOp,       ttkernel::BinaryMinTileOp>>,
+  std::pair<d2m::TilePowOp,         std::pair<ttkernel::PowBinaryTilesInitOp,      ttkernel::PowBinaryTilesOp>>,
+
+  // Elementwise SFPU Ternary.
+  std::pair<d2m::TileWhereOp,       std::pair<ttkernel::WhereTileInitOp,           ttkernel::WhereTileOp>>
 >;
 // clang-format on
 
@@ -453,17 +578,24 @@ public:
       auto cbA = getCB(rewriter, op.getA());
       auto cbB = getCB(rewriter, op.getB());
       auto outCB = getOutCB(rewriter, op);
-      setInsertionPointAfterOperands(rewriter, {cbA, cbB, outCB},
-                                     /*allowHoisting*/ true);
+
+      // Must have only 1 MatmulInit op per kernel, so we always insert at
+      // beginning of the func, and only if no MatmulInit already exists.
+      if (auto func = op->template getParentOfType<func::FuncOp>();
+          !hasMatmulInit(func)) {
+        setInsertionPointToFuncStart(rewriter, func);
+        auto transpose = i32(rewriter, op->getLoc(), 0);
+        rewriter.create<ttkernel::MatmulInitOp>(op->getLoc(), cbA, cbB, outCB,
+                                                transpose);
+      }
+
       auto transpose = i32(rewriter, op->getLoc(), 0);
-      rewriter.create<ttkernel::MatmulInitOp>(op->getLoc(), cbA, cbB, outCB,
-                                              transpose);
       rewriter.setInsertionPoint(insertionPoint->getBlock(), insertionPoint);
       rewriter.create<ttkernel::MatmulInitShortOp>(op->getLoc(), cbA, cbB,
                                                    transpose);
       rewriter.create<ttkernel::MatmulTilesOp>(op->getLoc(), cbA, cbB,
                                                adaptor.getA(), adaptor.getB(),
-                                               adaptor.getC(), transpose);
+                                               adaptor.getC());
     } else if constexpr (std::is_same_v<ConcreteOp, d2m::TileMatmulBlockOp>) {
       auto insertionPoint = rewriter.getInsertionPoint();
       auto cbA = getCB(rewriter, op.getA());
@@ -560,6 +692,28 @@ public:
       rewriter.create<ttkernel::ReduceTileOp>(
           op->getLoc(), cbA, cbB, adaptor.getA(), adaptor.getB(),
           adaptor.getC(), reduce_type, kernel_reduce_dim);
+    } else if constexpr (std::is_same_v<ConcreteOp, d2m::TileBcastOp>) {
+      ttkernel::BcastType bcastType = ttkernel::BcastType::None;
+      switch (op.getBcastType()) {
+      case d2m::TileBcastType::Col:
+        bcastType = ttkernel::BcastType::Col;
+        break;
+      case d2m::TileBcastType::Row:
+        bcastType = ttkernel::BcastType::Row;
+        break;
+      case d2m::TileBcastType::Scalar:
+        bcastType = ttkernel::BcastType::Scalar;
+        break;
+      case d2m::TileBcastType::None:
+        bcastType = ttkernel::BcastType::None;
+        break;
+      }
+      auto cb = getCB(rewriter, op.getInput());
+      auto dstIdx = getDstIdxFromResult(op.getResult());
+      rewriter.create<ttkernel::UnaryBcastInitOp>(op->getLoc(), cb, cb,
+                                                  bcastType);
+      rewriter.create<ttkernel::UnaryBcastTileOp>(
+          op->getLoc(), cb, adaptor.getInput(), dstIdx, bcastType);
     } else if constexpr (arity == 2) {
       auto dstIdx = getDstIdxFromResult(op.getResult());
       rewriter.create<InitOp>(op->getLoc(), getCB(rewriter, op.getLhs()),
@@ -593,9 +747,6 @@ public:
 
   static constexpr int arity = SFPUOp::arity;
 
-  static_assert(arity == 1 || arity == 2,
-                "Only unary and binary SFPUOps are supported");
-
   LogicalResult
   matchAndRewrite(ConcreteOp op, typename ConcreteOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
@@ -608,28 +759,36 @@ public:
     rewriter.create<ttkernel::InitSFPUOp>(op->getLoc(), inCB, outCB);
     rewriter.setInsertionPoint(insertionPoint->getBlock(), insertionPoint);
 
-    rewriter.create<InitOp>(op->getLoc());
-    if constexpr (std::is_same_v<SFPUOp, ttkernel::CeilTileOp> ||
-                  std::is_same_v<SFPUOp, ttkernel::FloorTileOp>) {
-      const auto elemType =
-          mlir::cast<ttcore::TileType>(op.getInput().getType())
-              .getElementType();
-      const bool isCBF32 = llvm::isa<Float32Type>(elemType);
-      if (isCBF32) {
-        if (std::is_same_v<SFPUOp, ttkernel::CeilTileOp>) {
-          rewriter.create<ttkernel::CeilTileF32Op>(op->getLoc(),
-                                                   adaptor.getInput());
+    // For binary ops (arity == 2), check if rhs is a scalar to create the right
+    // init op
+    if constexpr (arity == 2) {
+      auto rhsType = adaptor.getRhs().getType();
+      bool isScalarRhs = rhsType.isIntOrFloat();
+
+      if (isScalarRhs) {
+        // Use scalar-specific init ops
+        if constexpr (std::is_same_v<ConcreteOp, d2m::TilePowOp>) {
+          rewriter.create<ttkernel::PowerTileInitOp>(op->getLoc());
         } else {
-          rewriter.create<ttkernel::FloorTileF32Op>(op->getLoc(),
-                                                    adaptor.getInput());
+          rewriter.create<ttkernel::BinopWithScalarTileInitOp>(op->getLoc());
         }
       } else {
-        rewriter.create<SFPUOp>(op->getLoc(), adaptor.getInput());
+        rewriter.create<InitOp>(op->getLoc());
       }
-    } else if constexpr (std::is_same_v<SFPUOp, ttkernel::AbsTileOp> ||
-                         std::is_same_v<SFPUOp,
-                                        ttkernel::LogicalNotUnaryTileOp> ||
-                         std::is_same_v<SFPUOp, ttkernel::ReluTileOp>) {
+    } else if constexpr (std::is_same_v<InitOp, ttkernel::TypecastTileInitOp>) {
+      const auto inDtype =
+          mlir::cast<ttcore::TileType>(op.getInput().getType()).getDataType();
+      const auto outDtype =
+          mlir::cast<ttcore::TileType>(op.getResult().getType()).getDataType();
+      rewriter.create<ttkernel::TypecastTileInitOp>(op->getLoc(), inDtype,
+                                                    outDtype);
+    } else {
+      rewriter.create<InitOp>(op->getLoc());
+    }
+
+    if constexpr (std::is_same_v<SFPUOp, ttkernel::AbsTileOp> ||
+                  std::is_same_v<SFPUOp, ttkernel::LogicalNotUnaryTileOp> ||
+                  std::is_same_v<SFPUOp, ttkernel::ReluTileOp>) {
       const auto elemType =
           mlir::cast<ttcore::TileType>(op.getInput().getType())
               .getElementType();
@@ -696,18 +855,97 @@ public:
           mlir::cast<ttcore::TileType>(op.getResult().getType()).getDataType();
       rewriter.create<ttkernel::TypecastTileOp>(
           op->getLoc(), adaptor.getInput(), inDtype, outDtype);
+    } else if constexpr (std::is_same_v<SFPUOp, ttkernel::ClampScalarTileOp>) {
+      // ClampScalarOp has min/max F32 attributes that need to be bitcast to i32
+      auto loc = op->getLoc();
+      auto minFloat = rewriter.create<arith::ConstantOp>(
+          loc, rewriter.getF32FloatAttr(op.getMin().convertToFloat()));
+      auto maxFloat = rewriter.create<arith::ConstantOp>(
+          loc, rewriter.getF32FloatAttr(op.getMax().convertToFloat()));
+      auto minParam = rewriter.create<arith::BitcastOp>(
+          loc, rewriter.getI32Type(), minFloat);
+      auto maxParam = rewriter.create<arith::BitcastOp>(
+          loc, rewriter.getI32Type(), maxFloat);
+      rewriter.create<ttkernel::ClampScalarTileOp>(loc, adaptor.getInput(),
+                                                   minParam, maxParam);
     } else if constexpr (arity == 1) {
       rewriter.create<SFPUOp>(op->getLoc(), adaptor.getInput());
-    } else if constexpr (std::is_same_v<SFPUOp, ttkernel::MaxTilesOp>) {
-      rewriter.create<SFPUOp>(op->getLoc(), adaptor.getLhs(), adaptor.getRhs());
-    } else {
+    } else if constexpr (arity == 2) {
+      // Check if rhs is a scalar (float or integer) at runtime
+      auto rhsType = adaptor.getRhs().getType();
+      bool isScalarRhs = rhsType.isIntOrFloat();
+
+      if (isScalarRhs) {
+        // Handle scalar operand - need to use unary scalar ops
+        const auto dstIdx = adaptor.getLhs();
+        auto loc = op->getLoc();
+
+        // Create the appropriate unary scalar op based on the D2M op type
+        if constexpr (std::is_same_v<ConcreteOp, d2m::TileAddOp>) {
+          // Bitcast the scalar value to i32 to pass as parameter
+          rewriter.create<ttkernel::BinopWithScalarTileInitOp>(loc);
+          auto scalarParam = rewriter.create<arith::BitcastOp>(
+              loc, rewriter.getI32Type(), adaptor.getRhs());
+          rewriter.create<ttkernel::AddUnaryTileOp>(loc, dstIdx, scalarParam);
+        } else if constexpr (std::is_same_v<ConcreteOp, d2m::TileSubOp>) {
+          rewriter.create<ttkernel::BinopWithScalarTileInitOp>(loc);
+          auto scalarParam = rewriter.create<arith::BitcastOp>(
+              loc, rewriter.getI32Type(), adaptor.getRhs());
+          rewriter.create<ttkernel::SubUnaryTileOp>(loc, dstIdx, scalarParam);
+        } else if constexpr (std::is_same_v<ConcreteOp, d2m::TileMulOp>) {
+          rewriter.create<ttkernel::BinopWithScalarTileInitOp>(loc);
+          auto scalarParam = rewriter.create<arith::BitcastOp>(
+              loc, rewriter.getI32Type(), adaptor.getRhs());
+          rewriter.create<ttkernel::MulUnaryTileOp>(loc, dstIdx, scalarParam);
+        } else if constexpr (std::is_same_v<ConcreteOp, d2m::TileDivOp>) {
+          auto scalarParam = rewriter.create<arith::BitcastOp>(
+              loc, rewriter.getI32Type(), adaptor.getRhs());
+          rewriter.create<ttkernel::DivUnaryTileOp>(loc, dstIdx, scalarParam);
+        } else if constexpr (std::is_same_v<ConcreteOp, d2m::TilePowOp>) {
+          // For power, convert float value to integer (not bitcast)
+          auto scalarParam = rewriter.create<arith::FPToSIOp>(
+              loc, rewriter.getI32Type(), adaptor.getRhs());
+          rewriter.create<ttkernel::PowUnaryTileOp>(loc, dstIdx, scalarParam);
+        }
+        // Scalar ops operate in-place on DST slot - replace with the same
+        // dstIdx.
+        rewriter.replaceOp(op, dstIdx);
+        return success();
+      }
+      // Otherwise, this is a binary tile operation.
       OpBuilder::InsertionGuard guard(rewriter);
       const auto dstIdx = getDstIdxFromResult(op.getResult());
       setInsertionPointAfterOperands(
           rewriter, {adaptor.getLhs(), adaptor.getRhs(), dstIdx},
           /*allowHoisting*/ false);
-      rewriter.create<SFPUOp>(op->getLoc(), adaptor.getLhs(), adaptor.getRhs(),
-                              dstIdx);
+      if constexpr (std::is_same_v<SFPUOp, ttkernel::BitwiseAndBinaryTilesOp> ||
+                    std::is_same_v<SFPUOp, ttkernel::BitwiseOrBinaryTilesOp> ||
+                    std::is_same_v<SFPUOp, ttkernel::BitwiseXorBinaryTilesOp>) {
+        const auto dtype =
+            mlir::cast<ttcore::TileType>(op.getLhs().getType()).getDataType();
+        rewriter.create<SFPUOp>(op->getLoc(), adaptor.getLhs(),
+                                adaptor.getRhs(), dstIdx, dtype);
+      } else {
+        rewriter.create<SFPUOp>(op->getLoc(), adaptor.getLhs(),
+                                adaptor.getRhs(), dstIdx);
+      }
+    } else {
+      // Ternary tile operation (arity == 3)
+      OpBuilder::InsertionGuard guard(rewriter);
+      const auto dstIdx = getDstIdxFromResult(op.getResult());
+      setInsertionPointAfterOperands(rewriter,
+                                     {adaptor.getCondition(),
+                                      adaptor.getTrueValue(),
+                                      adaptor.getFalseValue(), dstIdx},
+                                     /*allowHoisting*/ false);
+      if constexpr (std::is_same_v<ConcreteOp, d2m::TileWhereOp>) {
+        const auto dtype =
+            mlir::cast<ttcore::TileType>(op.getTrueValue().getType())
+                .getDataType();
+        rewriter.create<ttkernel::WhereTileOp>(
+            op->getLoc(), adaptor.getCondition(), adaptor.getTrueValue(),
+            adaptor.getFalseValue(), dstIdx, dtype);
+      }
     }
 
     rewriter.eraseOp(op);
@@ -715,6 +953,139 @@ public:
   }
 };
 
+} // namespace
+
+namespace {
+
+// FPU rewriter for binary ops (Add, Sub, Mul).
+template <typename ConcreteOp>
+class D2MFPUBinaryRewriter : public OpConversionPattern<ConcreteOp> {
+public:
+  // Higher benefit than D2MSFPUOpsRewriter to ensure FPU path is tried first.
+  D2MFPUBinaryRewriter(TypeConverter &typeConverter, MLIRContext *context)
+      : OpConversionPattern<ConcreteOp>(typeConverter, context,
+                                        /*benefit=*/2) {}
+
+  LogicalResult
+  matchAndRewrite(ConcreteOp op, typename ConcreteOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    auto rhsType = adaptor.getRhs().getType();
+    bool isScalarRhs = rhsType.isIntOrFloat();
+
+    // Scalar operand: fallback to SFPU
+    if (isScalarRhs) {
+      return failure();
+    }
+
+    auto loc = op->getLoc();
+    bool lhsFromDst = operandFromDst(op.getLhs());
+    bool rhsFromDst = operandFromDst(op.getRhs());
+
+    if (lhsFromDst && rhsFromDst) {
+      // Both from DST: fallback to SFPU
+      return failure();
+    }
+
+    if (!lhsFromDst && !rhsFromDst) {
+      // Both from CB: standard FPU path
+      return emitFPUTiles(rewriter, op, adaptor, loc);
+    }
+
+    if (lhsFromDst) {
+      // LHS from Dst, RHS from Cb (FPU - DEST_TO_SRCA)
+      return emitFPUBinaryDestReuse(rewriter, op, adaptor, loc,
+                                    BinaryDestReuseType::DestToSrcA);
+    }
+
+    return emitFPUBinaryDestReuse(rewriter, op, adaptor, loc,
+                                  BinaryDestReuseType::DestToSrcB);
+  }
+
+private:
+  // Get the EltwiseBinaryType for this op
+  static constexpr ttkernel::EltwiseBinaryType getEltwiseBinaryType() {
+    if constexpr (std::is_same_v<ConcreteOp, d2m::TileAddOp>) {
+      return ttkernel::EltwiseBinaryType::Add;
+    } else if constexpr (std::is_same_v<ConcreteOp, d2m::TileSubOp>) {
+      return ttkernel::EltwiseBinaryType::Sub;
+    } else if constexpr (std::is_same_v<ConcreteOp, d2m::TileMulOp>) {
+      return ttkernel::EltwiseBinaryType::Mul;
+    }
+  }
+
+  // Standard FPU path
+  LogicalResult emitFPUTiles(ConversionPatternRewriter &rewriter, ConcreteOp op,
+                             typename ConcreteOp::Adaptor adaptor,
+                             Location loc) const {
+    auto cbA = getCB(rewriter, op.getLhs());
+    auto cbB = getCB(rewriter, op.getRhs());
+    auto outCB = getOutCB(rewriter, op);
+
+    auto insertionPoint = rewriter.getInsertionPoint();
+    setInsertionPointAfterOperands(rewriter, {cbA, cbB, outCB},
+                                   /*allowHoisting*/ true);
+    rewriter.create<ttkernel::BinaryOpInitCommonOp>(loc, cbA, cbB, outCB);
+    rewriter.setInsertionPoint(insertionPoint->getBlock(), insertionPoint);
+
+    auto dstIdx = getDstIdxFromResult(op.getResult());
+
+    if constexpr (std::is_same_v<ConcreteOp, d2m::TileAddOp>) {
+      rewriter.create<ttkernel::AddTilesInitOp>(loc, cbA, cbB);
+      rewriter.create<ttkernel::AddTilesOp>(loc, cbA, cbB, adaptor.getLhs(),
+                                            adaptor.getRhs(), dstIdx);
+    } else if constexpr (std::is_same_v<ConcreteOp, d2m::TileSubOp>) {
+      rewriter.create<ttkernel::SubTilesInitOp>(loc, cbA, cbB);
+      rewriter.create<ttkernel::SubTilesOp>(loc, cbA, cbB, adaptor.getLhs(),
+                                            adaptor.getRhs(), dstIdx);
+    } else if constexpr (std::is_same_v<ConcreteOp, d2m::TileMulOp>) {
+      rewriter.create<ttkernel::MulTilesInitOp>(loc, cbA, cbB);
+      rewriter.create<ttkernel::MulTilesOp>(loc, cbA, cbB, adaptor.getLhs(),
+                                            adaptor.getRhs(), dstIdx);
+    }
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+  // One operand from Dst, use binary_dest_reuse
+  LogicalResult emitFPUBinaryDestReuse(ConversionPatternRewriter &rewriter,
+                                       ConcreteOp op,
+                                       typename ConcreteOp::Adaptor adaptor,
+                                       Location loc,
+                                       BinaryDestReuseType reuseType) const {
+    // Get the Cb for the non-Dst operand
+    Value cb;
+    Value cbTileIdx;
+    if (reuseType == BinaryDestReuseType::DestToSrcA) {
+      // LHS from Dst, RHS from Cb
+      cb = getCB(rewriter, op.getRhs());
+      cbTileIdx = adaptor.getRhs();
+    } else {
+      cb = getCB(rewriter, op.getLhs());
+      cbTileIdx = adaptor.getLhs();
+    }
+
+    auto outCB = getOutCB(rewriter, op);
+
+    // Dst index is the same for input and output
+    auto dstIdx = getDstIdxFromResult(op.getResult());
+
+    auto insertionPoint = rewriter.getInsertionPoint();
+    setInsertionPointAfterOperands(rewriter, {cb, outCB},
+                                   /*allowHoisting*/ true);
+    rewriter.create<ttkernel::BinaryOpInitCommonOp>(loc, cb, cb, outCB);
+    rewriter.setInsertionPoint(insertionPoint->getBlock(), insertionPoint);
+
+    auto eltwiseType = getEltwiseBinaryType();
+    rewriter.create<ttkernel::BinaryDestReuseTilesInitOp>(loc, cb, eltwiseType,
+                                                          reuseType);
+    rewriter.create<ttkernel::BinaryDestReuseTilesOp>(
+        loc, cb, cbTileIdx, dstIdx, eltwiseType, reuseType);
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
 } // namespace
 
 namespace {
@@ -769,6 +1140,71 @@ public:
 
     return success();
   };
+};
+
+class D2MTileFillRewriter : public OpConversionPattern<d2m::TileFillOp> {
+public:
+  using OpConversionPattern<d2m::TileFillOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(d2m::TileFillOp op, d2m::TileFillOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    Value dstIdx = getDstIdxFromResult(op.getResult());
+
+    Value fillValue = adaptor.getValue();
+    Location loc = op->getLoc();
+
+    rewriter.create<ttkernel::ExperimentalTileFillOp>(loc, dstIdx, fillValue);
+
+    // Replace the op with its DST index so users (like TileWhereOp) get the
+    // correct operand value.
+    rewriter.replaceOp(op, dstIdx);
+    return success();
+  }
+};
+
+class D2MWriteRowMaskTileRewriter
+    : public OpConversionPattern<d2m::WriteRowMaskTileOp> {
+public:
+  using OpConversionPattern<d2m::WriteRowMaskTileOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(d2m::WriteRowMaskTileOp op,
+                  d2m::WriteRowMaskTileOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    Location loc = op->getLoc();
+    Value validRows = adaptor.getValidRows();
+    if (!validRows.getType().isInteger(32)) {
+      validRows = rewriter.create<arith::IndexCastOp>(
+          loc, rewriter.getI32Type(), validRows);
+    }
+    rewriter.create<ttkernel::ExperimentalWriteRowMaskTileOp>(
+        loc, validRows, adaptor.getOutput());
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+class D2MWriteColMaskTileRewriter
+    : public OpConversionPattern<d2m::WriteColMaskTileOp> {
+public:
+  using OpConversionPattern<d2m::WriteColMaskTileOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(d2m::WriteColMaskTileOp op,
+                  d2m::WriteColMaskTileOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    Location loc = op->getLoc();
+    Value validCols = adaptor.getValidCols();
+    if (!validCols.getType().isInteger(32)) {
+      validCols = rewriter.create<arith::IndexCastOp>(
+          loc, rewriter.getI32Type(), validCols);
+    }
+    rewriter.create<ttkernel::ExperimentalWriteColMaskTileOp>(
+        loc, validCols, adaptor.getOutput());
+    rewriter.eraseOp(op);
+    return success();
+  }
 };
 } // namespace
 
@@ -1087,24 +1523,32 @@ public:
         // Get virtual start coordinates from DMA op logical coordinates
         auto [virtY, virtX] = getVirtualCoordsFromLogicalCoords(
             rewriter, op.getLoc(), chipDesc, op.getMcastStartIndex());
-        // Get the multicast end coordinates from the virtual start coordinates
-        // and mcast shape
-        auto [mcastEndY, mcastEndX] = getMcastEndCoords(
-            rewriter, op.getLoc(), virtY, virtX, op.getMcastShape());
+        // Get the logical multicast end coordinates from the logical start
+        // coordinates and mcast shape then convert to virtual coordinates
+        auto [mcastEndY, mcastEndX] =
+            getMcastEndCoords(rewriter, op.getLoc(), op.getMcastStartIndex()[0],
+                              op.getMcastStartIndex()[1], op.getMcastShape());
+        auto [virtMcastEndY, virtMcastEndX] = getVirtualCoordsFromLogicalCoords(
+            rewriter, op.getLoc(), chipDesc, {mcastEndY, mcastEndX});
         auto numDestsIdx = rewriter.create<arith::MulIOp>(
             op.getLoc(), op.getMcastShape()[0], op.getMcastShape()[1]);
         auto numDests = rewriter.create<arith::IndexCastOp>(
             op.getLoc(), rewriter.getI32Type(), numDestsIdx);
+        auto numDestsMinusOne = rewriter.create<arith::SubIOp>(
+            op.getLoc(), numDests,
+            rewriter.create<arith::ConstantOp>(op.getLoc(),
+                                               rewriter.getI32Type(),
+                                               rewriter.getI32IntegerAttr(1)));
         auto mcastAddr =
             rewriter.create<ttkernel::ExperimentalGetNocMulticastAddrOp>(
-                op.getLoc(), virtX, virtY, mcastEndX, mcastEndY, dstL1Start,
-                nullptr);
+                op.getLoc(), virtX, virtY, virtMcastEndX, virtMcastEndY,
+                dstL1Start, nullptr);
         if (adaptor.getSrc() == adaptor.getDst()) {
           // If src and dst refer to the same memref, we do not loopback mcast
           // Dests are one less because the sender core is not included
           rewriter.create<ttkernel::NocAsyncWriteMulticastOp>(
-              op.getLoc(), srcL1Start, mcastAddr, transferSize, numDests,
-              nullptr, nullptr, nullptr);
+              op.getLoc(), srcL1Start, mcastAddr, transferSize,
+              numDestsMinusOne, nullptr, nullptr, nullptr);
         } else {
           // If src != dst, we loopback mcast
           rewriter.create<ttkernel::NocAsyncWriteMulticastLoopbackSrcOp>(
@@ -1114,12 +1558,8 @@ public:
       } else {
         // Local L1 to Local L1 local data movement lowering
         // Get local coordinates using myY and myX ops
-        auto myY = rewriter.create<d2m::CoreIndexOp>(
-            op.getLoc(), rewriter.getIndexType(),
-            rewriter.getI64IntegerAttr(0));
-        auto myX = rewriter.create<d2m::CoreIndexOp>(
-            op.getLoc(), rewriter.getIndexType(),
-            rewriter.getI64IntegerAttr(1));
+        auto myY = rewriter.create<ttkernel::MyLogicalYOp>(op.getLoc());
+        auto myX = rewriter.create<ttkernel::MyLogicalXOp>(op.getLoc());
         // Convert local coordinates to virtual coordinates
         auto [virtY, virtX] = getVirtualCoordsFromLogicalCoords(
             rewriter, op.getLoc(), chipDesc, ValueRange{myY, myX});
@@ -1169,26 +1609,38 @@ public:
   matchAndRewrite(d2m::CoreIndexOp op, d2m::CoreIndexOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
 
-    auto chipDesc = ttcore::getOpChipDescAttr(op);
+    Value logicalY = rewriter.create<ttkernel::MyLogicalYOp>(op.getLoc());
+    Value logicalX = rewriter.create<ttkernel::MyLogicalXOp>(op.getLoc());
 
-    assert(op.getDim() == 0 ||
-           op.getDim() == 1 &&
-               "Expected core index dim to be in range 0-1, failing.");
-    if (op.getDim()) {
-      auto coreIndex = rewriter.create<ttkernel::MyXOp>(op.getLoc(), nullptr);
-      auto normalizedCoreIndex = rewriter.create<arith::SubIOp>(
-          op.getLoc(), coreIndex,
-          index(rewriter, op->getLoc(),
-                chipDesc.getCoordTranslationOffsets()[1]));
-      rewriter.replaceOp(op, normalizedCoreIndex);
-    } else {
-      auto coreIndex = rewriter.create<ttkernel::MyYOp>(op.getLoc(), nullptr);
-      auto normalizedCoreIndex = rewriter.create<arith::SubIOp>(
-          op.getLoc(), coreIndex,
-          index(rewriter, op->getLoc(),
-                chipDesc.getCoordTranslationOffsets()[0]));
-      rewriter.replaceOp(op, normalizedCoreIndex);
+    // If no virtualization mapping, preserve legacy behavior.
+    // Note: phys_to_virt_map is optional on the op.
+    auto mapAttr = op.getPhysToVirtMapAttr();
+    if (!mapAttr || mapAttr.getValue().isEmpty()) {
+      TT_assertv((op.getDim() == 0 || op.getDim() == 1),
+                 "Expected core index dim to be in range 0-1 with no "
+                 "virtualization mapping, failing.");
+      rewriter.replaceOp(op, op.getDim() ? logicalX : logicalY);
+      return success();
     }
+
+    mlir::AffineMap map = mapAttr.getValue();
+
+    // The existing grid mapping includes a leading device index result, so we
+    // select (dim + 1).
+    const unsigned resultIdx = static_cast<unsigned>(op.getDim() + 1);
+    TT_assertv(resultIdx < map.getNumResults(),
+               "Expected result index to be less than the number of results, "
+               "failing.");
+    // The resultIdx is the index of the result that corresponds to the dim of
+    // the core index op, this new map has one result, required for use with
+    // affine apply op.
+    mlir::AffineMap selectedMap =
+        mlir::AffineMap::get(map.getNumDims(), map.getNumSymbols(),
+                             {map.getResult(resultIdx)}, rewriter.getContext());
+
+    Value virtDim = rewriter.create<mlir::affine::AffineApplyOp>(
+        op.getLoc(), selectedMap, ValueRange{logicalY, logicalX});
+    rewriter.replaceOp(op, virtDim);
     return success();
   }
 };
@@ -1322,6 +1774,11 @@ public:
     case d2m::ThreadType::Datamovement: {
       return ThreadType::Noc;
     }
+    case d2m::ThreadType::Unified: {
+      // Unified threads should have been split by SplitUnifiedThread before
+      // reaching this pass.
+      llvm_unreachable("Unexpected thread type in backend conversion");
+    }
     }
   }
 
@@ -1440,23 +1897,32 @@ public:
 
       auto [virtY, virtX] = getVirtualCoordsFromLogicalCoords(
           rewriter, op.getLoc(), chipDesc, op.getDstCoreIndex());
-      auto [mcastEndY, mcastEndX] = getMcastEndCoords(
-          rewriter, op.getLoc(), virtY, virtX, op.getMcastShape());
+      // Get the logical multicast end coordinates from the logical start
+      // coordinates and mcast shape then convert to virtual coordinates
+      auto [mcastEndY, mcastEndX] =
+          getMcastEndCoords(rewriter, op.getLoc(), op.getDstCoreIndex()[0],
+                            op.getDstCoreIndex()[1], op.getMcastShape());
+      auto [virtMcastEndY, virtMcastEndX] = getVirtualCoordsFromLogicalCoords(
+          rewriter, op.getLoc(), chipDesc, {mcastEndY, mcastEndX});
       Value numDestsIdx = rewriter.create<arith::MulIOp>(
           op.getLoc(), op.getMcastShape()[0], op.getMcastShape()[1]);
       Value numDests = rewriter.create<arith::IndexCastOp>(
           op.getLoc(), rewriter.getI32Type(), numDestsIdx);
+      Value numDestsMinusOne = rewriter.create<arith::SubIOp>(
+          op.getLoc(), numDests,
+          rewriter.create<arith::ConstantOp>(op.getLoc(), rewriter.getI32Type(),
+                                             rewriter.getI32IntegerAttr(1)));
       auto mcastAddr =
           rewriter.create<ttkernel::ExperimentalGetNocMulticastAddrOp>(
-              op.getLoc(), virtX, virtY, mcastEndX, mcastEndY, semaphoreAddr,
-              nullptr);
+              op.getLoc(), virtX, virtY, virtMcastEndX, virtMcastEndY,
+              semaphoreAddr, nullptr);
 
       auto semaphorePtr =
           rewriter.create<ttkernel::CastToL1PtrOp>(op.getLoc(), semaphoreAddr);
       rewriter.create<ttkernel::NocSemaphoreSetOp>(op.getLoc(), semaphorePtr,
                                                    value);
       rewriter.replaceOpWithNewOp<ttkernel::NocSemaphoreSetMulticastOp>(
-          op, semaphoreAddr, mcastAddr, numDests, nullptr, nullptr);
+          op, semaphoreAddr, mcastAddr, numDestsMinusOne, nullptr, nullptr);
     }
 
     return success();
@@ -1504,6 +1970,7 @@ void populateD2MToTTKernelPatterns(
                ttkernel::MemRefSubviewRewriter,
 
                // FPU.
+               ttkernel::D2MFPUOpsRewriter<d2m::TileBcastOp>,
                ttkernel::D2MFPUOpsRewriter<d2m::TileMatmulOp>,
                ttkernel::D2MFPUOpsRewriter<d2m::TileMatmulBlockOp>,
 
@@ -1515,21 +1982,27 @@ void populateD2MToTTKernelPatterns(
                ttkernel::D2MSFPUOpsRewriter<d2m::TileAbsOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileBitwiseNotOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileCeilOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileClampScalarOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileCosOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileErfOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileErfcOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileExpOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileFloorOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileGeluOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileHardsigmoidOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileLogOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileLogicalNotOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileNegativeOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileRecipOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileReluOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileRsqrtOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileSignOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileSqrtOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileSigmoidOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileSiluOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileSinOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileTanOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileTanhOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileEqzOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileNezOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileGtzOp>,
@@ -1538,16 +2011,32 @@ void populateD2MToTTKernelPatterns(
                ttkernel::D2MSFPUOpsRewriter<d2m::TileLezOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileTypecastOp>,
 
-               // Elementwise SFPU Binary.
+               // FPU Binary (precedes SFPU fallback patterns).
+               ttkernel::D2MFPUBinaryRewriter<d2m::TileAddOp>,
+               ttkernel::D2MFPUBinaryRewriter<d2m::TileSubOp>,
+               ttkernel::D2MFPUBinaryRewriter<d2m::TileMulOp>,
+
+               // Elementwise SFPU Binary (also handles scalar operands).
+               // Add/Sub/Mul are fallback for when FPU rewriter fails.
                ttkernel::D2MSFPUOpsRewriter<d2m::TileAddOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileSubOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileMulOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileBitwiseAndOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileBitwiseOrOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileBitwiseXorOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileDivOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TileMaximumOp>,
-               ttkernel::D2MSFPUOpsRewriter<d2m::TileMulOp>,
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileMinimumOp>,
                ttkernel::D2MSFPUOpsRewriter<d2m::TilePowOp>,
-               ttkernel::D2MSFPUOpsRewriter<d2m::TileSubOp>,
+
+               // Elementwise SFPU Ternary.
+               ttkernel::D2MSFPUOpsRewriter<d2m::TileWhereOp>,
 
                ttkernel::D2MTilizeUntilizeRewriter<d2m::TileTilizeBlockOp, ttkernel::ExperimentalTilizeBlockOp>,
                ttkernel::D2MTilizeUntilizeRewriter<d2m::TileUntilizeBlockOp, ttkernel::ExperimentalUntilizeBlockOp>,
+               ttkernel::D2MTileFillRewriter,
+               ttkernel::D2MWriteRowMaskTileRewriter,
+               ttkernel::D2MWriteColMaskTileRewriter,
                ttkernel::D2MTileTransposeRewriter,
                ttkernel::D2MDstReinterpretCastRewriter,
                ttkernel::AcquireDstRewriter,
@@ -1569,6 +2058,10 @@ void populateD2MToTTKernelPatterns(
   patterns.add<ttkernel::D2MGetGlobalOperandRewriter>(typeConverter, ctx, ttnnMode);
   patterns.add<ttkernel::D2MDMAReadRewriter>(typeConverter, ctx, &associatedDMAWaits, &cbProducerConsumer);
   patterns.add<ttkernel::D2MDMAWriteRewriter>(typeConverter, ctx, &associatedDMAWaits, &cbProducerConsumer);
+
+  // This is needed to lower affine apply ops that may be generated when
+  // `d2m.core_index` is used with a `phys_to_virt_map`.
+  populateAffineToStdConversionPatterns(patterns);
   // clang-format on
 }
 

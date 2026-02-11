@@ -34,7 +34,7 @@ tracy_*.tracy
 test/lit.site.cfg.py
 
 # Builder Test Default Artifact Paths
-/*-builder-artifacts/
+/builder-artifacts/
 
 # TTNN and TTMetal flatbuffers
 *.ttnn
@@ -52,5 +52,5 @@ test/lit.site.cfg.py
 # Wheel Artifacts
 **/dist/
 
-# Pykernel Artifacts
-generated/pykernels/*
+# Generated Artifacts
+generated/*

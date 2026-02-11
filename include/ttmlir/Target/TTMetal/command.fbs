@@ -17,6 +17,7 @@ table EnqueueProgramCommand {
   buffers: [BufferRef];
   cbs: [CBRef];
   program: ProgramDesc;
+  fabric_connection_config: tt.target.FabricConnectionConfig;
 }
 
 table EnqueueWriteBufferCommand {
@@ -56,7 +57,7 @@ table MemrefCopyCommand {
 
 table CpuCommand {
   ins: [BufferRef];
-  out: BufferRef;
+  outs: [BufferRef];
   func_name: string;
   dylib_id: uint32;
 }

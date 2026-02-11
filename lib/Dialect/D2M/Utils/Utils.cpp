@@ -3,59 +3,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttmlir/Dialect/D2M/Utils/Utils.h"
+#include "ttmlir/AffineMapUtils.h"
 #include "ttmlir/Asserts.h"
-#include "ttmlir/Dialect/D2M/IR/D2MOps.h"
-#include "ttmlir/Dialect/D2M/IR/D2MOpsInterfaces.h"
-#include "ttmlir/Utils.h"
-
-#include "ttmlir/Asserts.h"
+#include "ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.h"
 #include "ttmlir/Dialect/D2M/IR/D2MOpsInterfaces.h"
 #include "ttmlir/Dialect/TTCore/IR/Utils.h"
-#include "ttmlir/Utils.h"
+
+#include "mlir/Dialect/Affine/Utils.h"
+#include "mlir/IR/AffineExpr.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
 
 namespace mlir::tt::d2m::utils {
-
-// Calculate a reblocking affine map from inputShape to outputShape.
-mlir::AffineMap calculateReblockMap(mlir::ArrayRef<int64_t> inputShape,
-                                    mlir::ArrayRef<int64_t> outputShape,
-                                    mlir::MLIRContext *ctx) {
-  assert(inputShape.size() == outputShape.size() && "Rank must be preserved");
-
-  size_t rank = inputShape.size();
-  assert(rank % 2 == 0);
-
-  if (inputShape == outputShape) {
-    return AffineMap::getMultiDimIdentityMap(rank, ctx);
-  }
-
-  size_t halfRank = rank / 2;
-
-  mlir::ArrayRef<int64_t> inputShardShape = inputShape.drop_front(halfRank);
-  mlir::ArrayRef<int64_t> outputGridShape = outputShape.take_front(halfRank);
-  mlir::ArrayRef<int64_t> outputShardShape = outputShape.drop_front(halfRank);
-
-  mlir::SmallVector<mlir::AffineExpr> mapExprs(rank);
-
-  for (size_t i = 0; i < halfRank; i++) {
-    auto dG = getAffineDimExpr(i, ctx);
-    mapExprs[i] = dG.floorDiv(outputGridShape[i]);
-
-    size_t j = i + halfRank;
-    auto dS = getAffineDimExpr(j, ctx);
-    mapExprs[j] = dG * outputShardShape[i] + dS;
-  }
-  auto outputToCanonical = mlir::AffineMap::get(rank, 0, mapExprs, ctx);
-
-  for (size_t i = 0; i < halfRank; i++) {
-    size_t j = i + halfRank;
-    auto dS = getAffineDimExpr(j, ctx);
-    mapExprs[i] = dS.floorDiv(inputShardShape[i]);
-    mapExprs[j] = dS % inputShardShape[i];
-  }
-  auto canonicalToInput = mlir::AffineMap::get(rank, 0, mapExprs, ctx);
-
-  return canonicalToInput.compose(outputToCanonical);
-}
 
 llvm::SmallVector<int64_t>
 getSquareTargetGrid(mlir::ArrayRef<int64_t> targetGridShape) {
@@ -66,14 +27,22 @@ getSquareTargetGrid(mlir::ArrayRef<int64_t> targetGridShape) {
   return squareGrid;
 }
 
-Type getRegionLargestDstElemType(Region &region) {
+// Helper to find the largest DST element type in a region.
+// Returns nullptr if no DST-using ops are found.
+static Type findLargestDstElemType(Region &region) {
   auto getTypeNumberOfBits = [](Type type) {
     return ttcore::getNumberOfBits(ttcore::elementTypeToDataType(type));
   };
 
   Type largestType = nullptr;
   region.walk([&](OperandLoadStoreRegisterOpInterface op) {
-    for (Value v : op.getOperation()->getOperands()) {
+    for (auto [operandIdx, v] :
+         llvm::enumerate(op.getOperation()->getOperands())) {
+      // Skip scalar operands.
+      if (op.isScalarOperand(operandIdx)) {
+        continue;
+      }
+
       Type t = ttcore::getOperandInnerElementType(v);
 
       if (!largestType ||
@@ -100,68 +69,173 @@ Type getRegionLargestDstElemType(Region &region) {
     return WalkResult::advance();
   });
 
+  return largestType;
+}
+
+Type getRegionLargestDstElemType(Region &region) {
+  Type largestType = findLargestDstElemType(region);
   assert(largestType);
+  auto getTypeNumberOfBits = [](Type type) {
+    return ttcore::getNumberOfBits(ttcore::elementTypeToDataType(type));
+  };
   TT_assert(getTypeNumberOfBits(largestType) <= 32u);
   return largestType;
 }
 
-AffineMap concatInversePermutationMap(mlir::ArrayRef<AffineMap> affineMaps,
-                                      bool reverse) {
-  assert(!affineMaps.empty());
-  auto *ctx = affineMaps.front().getContext();
-
-  // Concat all of the indexing maps together, matmul example:
-  // (d0, d1, d2) -> (d0, d2)
-  // (d0, d1, d2) -> (d2, d1)
-  // (d0, d1, d2) -> (d0, d1)
-  // Becomes:
-  // (d0, d1, d2) -> (d0, d2, d2, d1, d0, d1)
-  AffineMap concat;
-
-  // We typically want to reverse it so that output dimensions get priority for
-  // the inverse permutation.
-  if (reverse) {
-    const auto reversedMaps = llvm::to_vector(llvm::reverse(affineMaps));
-    concat = mlir::concatAffineMaps(reversedMaps, ctx);
-  } else {
-    concat = mlir::concatAffineMaps(affineMaps, ctx);
-  }
-
-  // Invert the permutation to get a map that we can use to get the loop
-  // bounds. Above example becomes: (d0, d1, d2, d3, d4, d5) -> (d0, d3, d1)
-  return mlir::inversePermutation(concat);
+Type getRegionLargestDstElemTypeOrNull(Region &region) {
+  return findLargestDstElemType(region);
 }
 
-Value getPhysicalTensorOrMemref(mlir::Value tensorOrMemref) {
-
-  TT_assertv((mlir::isa<mlir::RankedTensorType>(tensorOrMemref.getType()) ||
-              mlir::isa<mlir::MemRefType>(tensorOrMemref.getType())),
-             "Expected a tensor or memref type");
-  auto physTensor = tensorOrMemref;
-
-  if (auto viewOp = mlir::dyn_cast<mlir::tt::d2m::ViewOpInterface>(
-          tensorOrMemref.getDefiningOp())) {
-    physTensor = viewOp.getInput();
-  } else if (auto toLayoutOp = mlir::dyn_cast<mlir::tt::d2m::ToLayoutOp>(
-                 tensorOrMemref.getDefiningOp())) {
-    return getPhysicalTensorOrMemref(toLayoutOp.getInitOperand());
-
-  } else if (auto genericOp = mlir::dyn_cast<mlir::tt::d2m::GenericOp>(
-                 tensorOrMemref.getDefiningOp())) {
-    // Assume that if the defining op is a generic op, the output is the first
-    // of the outputs.
-    physTensor = getPhysicalTensorOrMemref(genericOp.getOutputs()[0]);
+RankedTensorType reblockTensor(RankedTensorType oldTensor,
+                               ArrayRef<int64_t> newGridShape) {
+  auto oldLayout = mlir::cast<ttcore::MetalLayoutAttr>(oldTensor.getEncoding());
+  if (oldLayout.getGridShape(oldTensor) == newGridShape) {
+    return oldTensor;
   }
 
-  return physTensor;
+  auto [newShape, reblockMap] = ttmlir::utils::calculateReblockMapForGrid(
+      oldTensor.getShape(), newGridShape, oldTensor.getContext());
+
+  ttcore::MetalLayoutAttr newLayout = oldLayout.withIndexAffineMap(reblockMap);
+  return RankedTensorType::get(newShape, oldTensor.getElementType(), newLayout);
 }
 
-ArrayRef<int64_t> getGridShape(Value tensorOrMemref) {
-  TT_assertv((mlir::isa<RankedTensorType>(tensorOrMemref.getType()) ||
-              mlir::isa<MemRefType>(tensorOrMemref.getType())),
-             "Expected a tensor or memref type");
-  return ttcore::getDeviceLayout(tensorOrMemref)
-      .getGridShape(mlir::cast<ShapedType>(tensorOrMemref.getType()));
+std::optional<SmallVector<int64_t>>
+computeDimConstraints(mlir::ArrayRef<mlir::AffineMap> indexingMaps,
+                      mlir::ArrayRef<mlir::SmallVector<int64_t>> shapes) {
+  TT_assert(!indexingMaps.empty());
+  TT_assert(indexingMaps.size() == shapes.size());
+  auto numDims = indexingMaps.front().getNumDims();
+  SmallVector<int64_t> constrainedDims(numDims, 0);
+  for (auto [shapeIdx, shape] : llvm::enumerate(shapes)) {
+    auto dimProjectionMap =
+        mlir::inverseAndBroadcastProjectedPermutation(indexingMaps[shapeIdx]);
+    auto impliedDimConstraints = dimProjectionMap.compose(shape);
+
+    for (auto [dimIdx, dimConstraint] :
+         llvm::enumerate(impliedDimConstraints)) {
+      if (dimConstraint == 0) {
+        continue;
+      }
+
+      // Early exit if shapes are incompatible.
+      if (constrainedDims[dimIdx] != 0 &&
+          constrainedDims[dimIdx] != dimConstraint) {
+        return std::nullopt;
+      }
+      constrainedDims[dimIdx] = dimConstraint;
+    }
+  }
+  return constrainedDims;
+}
+
+SmallVector<Value> buildGridIndices(OpBuilder &builder, Location loc,
+                                    AffineMap indexingMap) {
+  // Create dimension values by creating BlockIndexOp for each dimension
+  SmallVector<Value> dimValues;
+  for (unsigned i = 0; i < indexingMap.getNumDims(); ++i) {
+    dimValues.push_back(
+        builder.create<BlockIndexOp>(loc, static_cast<int64_t>(i)));
+  }
+
+  // For each result expression, use expandAffineExpr to translate to arith ops
+  SmallVector<Value> indices;
+  for (unsigned i = 0; i < indexingMap.getNumResults(); ++i) {
+    AffineExpr expr = indexingMap.getResult(i);
+    Value result = mlir::affine::expandAffineExpr(builder, loc, expr, dimValues,
+                                                  /*symbolValues=*/{});
+    indices.push_back(result);
+  }
+
+  TT_assert(indices.size() == indexingMap.getNumResults());
+  return indices;
+}
+
+static llvm::SmallVector<int64_t>
+getPhysicalGridShapeFromShapeAndMap(ArrayRef<int64_t> overallDeviceShape,
+                                    AffineMap map) {
+  TT_assert(map.getNumResults() >= 2u);
+  auto gridResultMap = ttmlir::utils::affineMapTakeFrontResults(map, 2);
+  TT_assert(overallDeviceShape.size() == gridResultMap.getNumDims());
+  return ttmlir::utils::evalShape(gridResultMap, overallDeviceShape);
+}
+
+SmallVector<int64_t> getPhysicalGridShape(Value tensorOrMemref) {
+  // Handle view-like ops first.
+  if (auto viewOp = tensorOrMemref.getDefiningOp<d2m::ViewOpInterface>()) {
+    ttcore::DeviceAttr device = ttcore::lookupDevice(viewOp);
+    auto deviceGridShape = device.getWorkerGrid().getShape();
+    auto outputGridShape = ttcore::getGridShape(tensorOrMemref);
+
+    bool rankMismatch = outputGridShape.size() != deviceGridShape.size();
+    bool outOfDeviceGridBounds = (outputGridShape[0] > deviceGridShape[0]) &&
+                                 (outputGridShape[1] > deviceGridShape[1]);
+
+    // For views, assume that if direct 1:1 mapping to device grid shape is
+    // impossible, the physical grid shape is given by
+    // findLegalPhysicalGridForVolume(). This is checked against actual gridAttr
+    // inverse map and output virtual grid shape in GenericOp::verify().
+    if (rankMismatch || outOfDeviceGridBounds) {
+      auto physicalGridShape = findLegalPhysicalGridForVolume(
+          ttmlir::utils::volume<int64_t>(outputGridShape), deviceGridShape);
+      return physicalGridShape;
+    }
+    // View virtual and physical grid shapes are equivalent if directly mappable
+    // to device grid.
+    return SmallVector<int64_t>(outputGridShape);
+  }
+
+  // If not a view, extract DeviceLayoutInterface and get physical grid shape
+  // by applying virtualization map to device shape.
+  auto shapeType = tensorOrMemref.getType();
+  ttcore::DeviceLayoutInterface layout;
+  SmallVector<int64_t> deviceShape;
+  layout = ttcore::getDeviceLayout(tensorOrMemref);
+  TT_assert(layout);
+  deviceShape = llvm::to_vector(
+      dyn_cast<ShapedType>(tensorOrMemref.getType()).getShape());
+
+  if (auto vmap = layout.getVirtualizationMapIfExists()) {
+    TT_assert(!vmap->isEmpty());
+    return getPhysicalGridShapeFromShapeAndMap(deviceShape, *vmap);
+  }
+  // If no virtualization map, physical grid shape == virtual grid shape.
+  SmallVector<int64_t> gridShape =
+      to_vector(layout.getGridShape(dyn_cast<ShapedType>(shapeType)));
+  return gridShape;
+}
+
+SmallVector<int64_t>
+findLegalPhysicalGridForVolume(int64_t gridVolume,
+                               ArrayRef<int64_t> targetGridShape) {
+  assert(gridVolume > 0 && "Grid volume must be positive");
+  assert(targetGridShape.size() >= 2u &&
+         "Target grid shape must provide at least two dimensions");
+  assert((targetGridShape[0] > 0 && targetGridShape[1] > 0) &&
+         "Target grid dimensions must be positive");
+
+  auto fitsTarget = [&](int64_t dimY, int64_t dimX) {
+    return dimY <= targetGridShape[0] && dimX <= targetGridShape[1];
+  };
+
+  int64_t y = 1;
+  // Find the largest factor of grid volume that is <= sqrt(gridVolume).
+  for (int64_t i = static_cast<int64_t>(std::sqrt(gridVolume)); i > 0; --i) {
+    if (gridVolume % i == 0) {
+      int64_t candidateY = i;
+      int64_t candidateX = gridVolume / i;
+      if (fitsTarget(candidateY, candidateX)) {
+        return {candidateY, candidateX};
+      }
+      if (fitsTarget(candidateX, candidateY)) {
+        return {candidateX, candidateY};
+      }
+      if (y == 1) {
+        y = candidateY;
+      }
+    }
+  }
+  return {};
 }
 
 } // namespace mlir::tt::d2m::utils

@@ -65,7 +65,6 @@ def TTCore_GridAttr : TTCore_Attr<"Grid", "grid"> {
         }
         return cGridVolume;
       }
-      SmallVector<int64_t> getPhysicalGridShape(ArrayRef<int64_t> deviceGridShape);
 
       uint64_t getRank() const { return getShape().size(); }
   }];
@@ -290,7 +289,8 @@ def TTCore_ShardLayoutAttr : TTCore_Attr<"ShardLayout", "shard", [TTCore_DeviceL
     AffineMap getAffineMap() const;
 
     std::optional<mlir::AffineMap> getVirtualizationMapIfExists() {
-      return getCoreVirtualizationMap();
+      auto vmap = getCoreVirtualizationMap();
+      return (vmap.isEmpty()) ? std::nullopt : std::make_optional(vmap);
     }
 
     unsigned getRank() const { return getStride().size(); }
@@ -416,7 +416,7 @@ def TTCore_MetalLayoutAttr : TTCore_Attr<"MetalLayout", "metal_layout", [TTCore_
     DefaultValuedParameter<"MemorySpace",
                             "MemorySpace::System">:$memory_space,
 
-   DefaultValuedParameter<"TensorMemoryLayout", "TensorMemoryLayout::Sharded">:$memory_layout,
+   AttrParameter<"TensorMemoryLayout", "Tensor memory layout">:$memory_layout,
 
     // Optional index remapping (e.g., view remap or virtual→physical grid mapping).
     // Defaults to empty, which is treated as identity.
@@ -448,6 +448,12 @@ def TTCore_MetalLayoutAttr : TTCore_Attr<"MetalLayout", "metal_layout", [TTCore_
                                      OOBVal oobVal, MemorySpace memorySpace,
                                      TensorMemoryLayout memoryLayout,
                                      DenseIntElementsAttr collapseIntervals,
+                                     mlir::AffineMap indexAffineMap);
+    static MetalLayoutAttr get(::mlir::MLIRContext *context,
+                                     ArrayRef<int64_t> logicalShape,
+                                     OOBVal oobVal, MemorySpace memorySpace,
+                                     TensorMemoryLayout memoryLayout,
+                                     DenseIntElementsAttr collapseIntervals,
                                      ArrayRef<int64_t> dimAlignments
                                      );
 
@@ -460,6 +466,9 @@ def TTCore_MetalLayoutAttr : TTCore_Attr<"MetalLayout", "metal_layout", [TTCore_
                                      mlir::AffineMap indexAffineMap
                                      );
 
+    MetalLayoutAttr compose(mlir::AffineMap indexAffineMap) const;
+    MetalLayoutAttr withIndexAffineMap(mlir::AffineMap indexAffineMap) const;
+
     // Derive the physical tensor shape from logical shape and grid.
     llvm::SmallVector<int64_t> getPhysicalShape(ArrayRef<int64_t> tileShape) const;
 
@@ -468,6 +477,14 @@ def TTCore_MetalLayoutAttr : TTCore_Attr<"MetalLayout", "metal_layout", [TTCore_
 
     static llvm::SmallVector<int64_t> normalizeAndFlattenIntervals(DenseIntElementsAttr inputIntervals,
                                    size_t inputRank);
+
+    // computes collapsed intervals for an ND to 2D collapse (leading dims are collapsed)
+    static DenseIntElementsAttr computeDefaultCollapsedIntervals(MLIRContext* context, int rank);
+
+    static llvm::SmallVector<int64_t> computeGridAwareDimAlignments(
+      ArrayRef<int64_t> logicalShape,
+      ArrayRef<int64_t> deviceGridShape,
+      ArrayRef<int64_t> normalizedIntervals);
 
     llvm::SmallVector<int64_t> getDeviceShape(ArrayRef<int64_t> gridShape, ArrayRef<int64_t> tileShape) const;
 
@@ -491,15 +508,18 @@ def TTCore_MetalLayoutAttr : TTCore_Attr<"MetalLayout", "metal_layout", [TTCore_
     // Returns the full rank (including grid dimensions).
     unsigned getRank() const { return getNormalizedIntervals().size(); }
 
-    // Computes the implied physical grid shape using the grid shape and index map (if present)
-    llvm::SmallVector<int64_t> getPhysicalGridShape(ShapedType tensorType) const;
-
     std::optional<mlir::AffineMap> getVirtualizationMapIfExists() {
-      return getIndexAffineMap();
+      auto vmap = getIndexAffineMap();
+      return (vmap.isEmpty()) ? std::nullopt : std::make_optional(vmap);
     }
+
+    // Returns true if this layout has two or more dims collapsed into a single dim
+    bool hasNonTrivialCollapsedDims(ArrayRef<int64_t> deviceShape);
 
     bool isView() { return false; }
   }];
+
+  let genVerifyDecl = 1;
 }
 
 def TTCore_DeviceAttr : TTCore_Attr<"Device", "device", []> {
@@ -590,6 +610,10 @@ def TTCore_OOBValAttr : EnumAttr<TTCore_Dialect, TTCore_OOBVal, "oob_val"> {
   let assemblyFormat = "`<` $value `>`";
 }
 
+def TTCore_TensorMemoryLayoutAttr : EnumAttr<TTCore_Dialect, TTCore_TensorMemoryLayout, "tensor_memory_layout"> {
+  let assemblyFormat = "`<` $value `>`";
+}
+
 def TTCore_IteratorTypeAttr : EnumAttr<TTCore_Dialect, TTCore_IteratorType, "iterator_type"> {
   let assemblyFormat = "`<` $value `>`";
 }
@@ -657,6 +681,24 @@ def TTCore_MeshesAttr : TTCore_Attr<"Meshes", "meshes"> {
         }
         return nullptr;
       }
+  }];
+}
+
+def TTCore_RuntimeTensorShardingAttr : TTCore_Attr<"RuntimeTensorSharding", "runtime_tensor_sharding"> {
+  let summary = "Runtime tensor sharding information";
+  let description = [{
+    Holds the runtime sharding information for this tensor.
+    This includes whether the tensor is presharded/unsharded and its per device shape.
+    This attribute is required for graphs coming from torch-xla/jax where the inputs/outputs to the graph can be presharded.
+    Any tool built ontop of mlir runtime needs to know how to generate the inputs (unsharded or presharded) and this attribute encapsulate that information.
+  }];
+  let parameters = (ins
+    "ShardStatusAttr":$shardStatus,
+    "RankedTensorType":$localShape);
+
+  let assemblyFormat = [{
+        `shard_status` `=` $shardStatus `,`
+        `local_shape` `=` $localShape
   }];
 }
 

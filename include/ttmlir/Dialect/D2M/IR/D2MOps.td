@@ -16,29 +16,31 @@ include "mlir/IR/OpAsmInterface.td"
 
 // Minimal scaffolding op: ViewLayout
 
-def D2M_ViewLayoutOp : D2M_Op<"view_layout", [
-    Pure,
-    D2M_ViewOpInterface,
-    DeclareOpInterfaceMethods<OpAsmOpInterface, ["getAsmResultNames"]>,
-    DeclareOpInterfaceMethods<BufferizableOpInterface, [
-      "bufferizesToMemoryRead",
-      "bufferizesToMemoryWrite",
-      "bufferize",
-      "getAliasingValues",
-      "getBufferType"
-    ]>
-  ]> {
+def D2M_ViewLayoutOp
+    : D2M_Op<
+          "view_layout",
+          [Pure, D2M_ViewOpInterface,
+           DeclareOpInterfaceMethods<OpAsmOpInterface, ["getAsmResultNames"]>,
+           DeclareOpInterfaceMethods<BufferizableOpInterface,
+                                     ["bufferizesToMemoryRead",
+                                      "bufferizesToMemoryWrite", "bufferize",
+                                      "getAliasingValues", "getBufferType"]>]> {
   let summary = "View Layout op (D2M subset)";
   let description = [{
     Create a representational view of a tensor/memref with a different layout.
     This is a no-op for codegen; consumers are expected to compose layouts.
   }];
 
-  let arguments = (ins AnyRankedTensorOrMemRef:$input, DefaultValuedAttr<BoolAttr, "false">:$reinterpretLayout);
+  let arguments = (ins AnyRankedTensorOrMemRef:$input,
+      DefaultValuedAttr<BoolAttr, "false">:$reinterpretLayout);
   let results = (outs AnyRankedTensorOrMemRef:$result);
 
   let assemblyFormat = [{
     $input attr-dict `:` type($input) `->` type($result)
+  }];
+
+  let extraClassDeclaration = [{
+    bool isReblockOnly();
   }];
 
   let hasVerifier = 1;
@@ -49,18 +51,16 @@ def D2M_ViewLayoutOp : D2M_Op<"view_layout", [
 // Layout transition and streaming ops (D2M variants)
 //===----------------------------------------------------------------------===//
 
-def D2M_ToLayoutOp : D2M_Op<"to_layout", [
-    DeclareOpInterfaceMethods<BufferizableOpInterface, [
-      "bufferizesToMemoryRead",
-      "bufferizesToMemoryWrite",
-      "bufferize",
-      "getAliasingValues",
-      "getBufferType"
-    ]>,
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
-  ]> {
-    let summary = "Layout op.";
-    let description = [{
+def D2M_ToLayoutOp
+    : D2M_Op<
+          "to_layout",
+          [DeclareOpInterfaceMethods<
+               BufferizableOpInterface, ["bufferizesToMemoryRead",
+                                         "bufferizesToMemoryWrite", "bufferize",
+                                         "getAliasingValues", "getBufferType"]>,
+           DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Layout op.";
+  let description = [{
       ToLayout operation, transition tensors from one layout to another.  Some examples include:
         - Transitioning between different memory spaces, e.g. DRAM to L1.
         - Transitioning between different data types, e.g. f32 to f16.
@@ -68,69 +68,125 @@ def D2M_ToLayoutOp : D2M_Op<"to_layout", [
         - Transitioning between different tensor sharding
         - Some combination of the above
 
-      ```llvm
+      ```mlir
       #layout = #ttcore.metal_layout<8192x128x1, undef, <1x1>, memref<64x128xf32, #system>>
       #layout1 = #ttcore.metal_layout<8192x128x1, undef, <1x1>, memref<64x128xf32, #l1_>>
       %1 = "d2m.to_layout"(%arg0, %0) : (tensor<64x128xf32, #layout>, tensor<64x128xf32, #layout1>) -> tensor<64x128xf32, #layout1>
       ```
     }];
 
-    let arguments = (ins AnyRankedTensorOrMemRef:$input,
-                         AnyRankedTensorOrMemRef:$output,
-                         OptionalAttr<TTCore_MetalLayoutAttr>:$layout);
-    let results = (outs Variadic<AnyRankedTensor>:$results);
+  let arguments = (ins AnyRankedTensorOrMemRef:$input,
+      AnyRankedTensorOrMemRef:$output);
+  let results = (outs Variadic<AnyRankedTensor>:$results);
 
-    let assemblyFormat = [{ $input `,` $output `:` type($input) `into` type($output) (`hostInfo` `=` $layout^)? attr-dict (`->` type($results)^)? }];
+  let assemblyFormat =
+      [{ $input `,` $output `:` type($input) `into` type($output) attr-dict (`->` type($results)^)? }];
 
-
-    let builders =
-    [
-      OpBuilder<(ins "Value": $input, "Value": $output, CArg<"ttcore::MetalLayoutAttr", "nullptr">: $layout),
-      [{
-        build($_builder, $_state, {output.getType()}, input, output, layout);
+  let builders = [OpBuilder<(ins "Value":$input, "Value":$output), [{
+        build($_builder, $_state, {output.getType()}, input, output);
       }]>,
-    ];
+  ];
 
-    let extraClassDeclaration = [{
-      struct CompoundComponents {
-        bool isLayoutChange = false;
-        bool isGridChange = false;
-        bool isFormatChange = false;
-        bool isMemorySpaceChange = false;
-
-        bool isCompound() {
-          return isLayoutChange + isFormatChange + (isGridChange || isMemorySpaceChange) > 1;
-        }
-      };
-
-      // Returns booleans indicating if the op changes layout, grid, format, memory space or memory layout.
-      CompoundComponents compoundComponents();
-      bool isCompound() { return compoundComponents().isCompound(); }
-      ttcore::MetalLayoutAttr getOrCreateInputLayout();
-      ttcore::MetalLayoutAttr getOrCreateOutputLayout();
-      Value getInitOperand() { return getOperand(1); }
-
+  let extraClassDeclaration = [{
       bool isHostToDevice();
       bool isDeviceToHost();
     }];
 
-    let hasVerifier = 1;
-    let hasFolder = 1;
-    let hasCanonicalizer = 1;
+  let hasVerifier = 1;
+  let hasFolder = 1;
+  let hasCanonicalizer = 1;
 }
 
-def D2M_StreamLayoutOp : D2M_Op<"stream_layout", [
-    Pure,
-    D2M_ViewOpInterface,
-    DeclareOpInterfaceMethods<OpAsmOpInterface, ["getAsmResultNames"]>,
-    DeclareOpInterfaceMethods<BufferizableOpInterface, [
-      "bufferizesToMemoryRead",
-      "bufferizesToMemoryWrite",
-      "bufferize",
-      "getAliasingValues",
-      "getBufferType"
-    ]>
-  ]> {
+//===----------------------------------------------------------------------===//
+// Host-Device Transfer Ops
+//===----------------------------------------------------------------------===//
+
+def D2M_ToDeviceOp
+    : D2M_Op<
+          "to_device",
+          [DeclareOpInterfaceMethods<
+               BufferizableOpInterface, ["bufferizesToMemoryRead",
+                                         "bufferizesToMemoryWrite", "bufferize",
+                                         "getAliasingValues", "getBufferType"]>,
+           DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Transfer data from host to device.";
+  let description = [{
+      ToDevice operation transfers tensor data from host (system) memory to device memory.
+      This is the explicit host-to-device data movement operation that replaces the
+      overloaded system transfer case of ToLayoutOp.
+
+      The `layout` attribute stores the device layout information needed for the transfer.
+
+      ```mlir
+      #layout = #ttcore.metal_layout<8192x128x1, undef, <1x1>, memref<64x128xf32, #l1_>>
+      %1 = d2m.to_device %arg0, %0 layout = #layout : tensor<64x128xf32> into tensor<64x128xf32, #layout>
+      ```
+    }];
+
+  let arguments = (ins AnyRankedTensorOrMemRef:$input,
+      AnyRankedTensorOrMemRef:$output, TTCore_MetalLayoutAttr:$layout);
+  let results = (outs Variadic<AnyRankedTensor>:$results);
+
+  let assemblyFormat =
+      [{ $input `,` $output `layout` `=` $layout attr-dict `:` type($input) `into` type($output) (`->` type($results)^)? }];
+
+  let builders = [OpBuilder<(ins "Value":$input, "Value":$output,
+                                "ttcore::MetalLayoutAttr":$layout),
+                            [{
+        build($_builder, $_state, {output.getType()}, input, output, layout);
+      }]>,
+  ];
+
+  let hasVerifier = 1;
+}
+
+def D2M_ToHostOp
+    : D2M_Op<
+          "to_host", [DeclareOpInterfaceMethods<
+                          BufferizableOpInterface,
+                          ["bufferizesToMemoryRead", "bufferizesToMemoryWrite",
+                           "bufferize", "getAliasingValues", "getBufferType"]>,
+                      DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Transfer data from device to host.";
+  let description = [{
+      ToHost operation transfers tensor data from device memory to host (system) memory.
+      This is the explicit device-to-host data movement operation that replaces the
+      overloaded system transfer case of ToLayoutOp.
+
+      The `layout` attribute stores the device layout information needed for the transfer.
+
+      ```mlir
+      #layout = #ttcore.metal_layout<8192x128x1, undef, <1x1>, memref<64x128xf32, #l1_>>
+      %1 = d2m.to_host %arg0, %0 layout = #layout : tensor<64x128xf32, #layout> into tensor<64x128xf32>
+      ```
+    }];
+
+  let arguments = (ins AnyRankedTensorOrMemRef:$input,
+      AnyRankedTensorOrMemRef:$output, TTCore_MetalLayoutAttr:$layout);
+  let results = (outs Variadic<AnyRankedTensor>:$results);
+
+  let assemblyFormat =
+      [{ $input `,` $output `layout` `=` $layout attr-dict `:` type($input) `into` type($output) (`->` type($results)^)? }];
+
+  let builders = [OpBuilder<(ins "Value":$input, "Value":$output,
+                                "ttcore::MetalLayoutAttr":$layout),
+                            [{
+        build($_builder, $_state, {output.getType()}, input, output, layout);
+      }]>,
+  ];
+
+  let hasVerifier = 1;
+}
+
+def D2M_StreamLayoutOp
+    : D2M_Op<
+          "stream_layout",
+          [Pure, D2M_ViewOpInterface,
+           DeclareOpInterfaceMethods<OpAsmOpInterface, ["getAsmResultNames"]>,
+           DeclareOpInterfaceMethods<BufferizableOpInterface,
+                                     ["bufferizesToMemoryRead",
+                                      "bufferizesToMemoryWrite", "bufferize",
+                                      "getAliasingValues", "getBufferType"]>]> {
   let hasCanonicalizer = 1;
   let summary = "Stream layout (D2M)";
   let description = [{
@@ -139,59 +195,76 @@ def D2M_StreamLayoutOp : D2M_Op<"stream_layout", [
   }];
 
   let arguments = (ins AnyRankedTensorOrMemRef:$input,
-                       AnyRankedTensorOrMemRef:$storage);
+      AnyRankedTensorOrMemRef:$storage);
   let results = (outs AnyRankedTensorOrMemRef:$result);
 
   let hasVerifier = 1;
 }
 
-def D2M_GenericOp : D2M_Op<"generic",
-  [ AttrSizedOperandSegments
-  , NoTerminator
-  , DestinationStyleOpInterface
-  , DeclareOpInterfaceMethods<OpAsmOpInterface, ["getAsmBlockArgumentNames", "getAsmBlockNames"]>
-  , DeclareOpInterfaceMethods<BufferizableOpInterface, [
-      "bufferizesToMemoryRead",
-      "bufferizesToMemoryWrite",
-      "bufferize",
-      "getAliasingValues",
-      "getBufferType",
-      "isWritable",
-      "hasTensorSemantics",
-    ]>
-  , DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
-  ]> {
-    let summary = "Generically dispatch work to a grid of cores (D2M).";
-    let description = [{
+def D2M_GenericOp
+    : D2M_Op<
+          "generic",
+          [AttrSizedOperandSegments, NoTerminator, DestinationStyleOpInterface,
+           DeclareOpInterfaceMethods<
+               OpAsmOpInterface, ["getAsmBlockArgumentNames",
+                                  "getAsmBlockNames"]>,
+           DeclareOpInterfaceMethods<
+               BufferizableOpInterface, ["bufferizesToMemoryRead",
+                                         "bufferizesToMemoryWrite", "bufferize",
+                                         "getAliasingValues", "getBufferType",
+                                         "isWritable", "hasTensorSemantics",
+]>,
+           DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Generically dispatch work to a grid of cores (D2M).";
+  let description = [{
       Same semantics as D2M generic; carries regions for compute/datamovement
       to be consumed by the metal path.
     }];
 
-    let arguments = (ins Variadic<AnyRankedTensorOrMemRef>:$inputs,
-                         Variadic<AnyRankedTensorOrMemRef>:$outputs,
-                         TTCore_GridAttr:$grid,
-                         I64ArrayAttr:$block_factors,
-                         AffineMapArrayAttr:$indexing_maps,
-                         TTCore_IteratorTypeArrayAttr:$iterator_types,
-                         D2M_ThreadArrayAttr:$threads);
-    let results = (outs Variadic<AnyRankedTensor>:$results);
-    let regions = (region VariadicRegion<AnyRegion>:$regions);
+  let arguments = (ins Variadic<AnyRankedTensorOrMemRef>:$inputs,
+      Variadic<AnyRankedTensorOrMemRef>:$outputs, TTCore_GridAttr:$grid,
+      I64ArrayAttr:$block_factors, AffineMapArrayAttr:$indexing_maps,
+      TTCore_IteratorTypeArrayAttr:$iterator_types,
+      D2M_ThreadArrayAttr:$threads,
+      OptionalAttr<DenseI64ArrayAttr>:$scratch_inputs);
+  let results = (outs Variadic<AnyRankedTensor>:$results);
+  let regions = (region VariadicRegion<AnyRegion>:$regions);
 
-    let assemblyFormat = [{ attr-dict `\n`
-    ` ` ` ` ` ` ` ` `ins` `(` $inputs `:` type($inputs) `)` `\n`
+  let assemblyFormat = [{ attr-dict `\n`
+    ` ` ` ` ` ` ` ` `ins` `(` $inputs (`:` type($inputs)^)? `)` `\n`
     ` ` ` ` ` ` ` ` `outs` `(` $outputs  `:` type($outputs) `)` ` `  $regions (`:`  type($results)^ )?
     }];
 
-    let hasVerifier = 1;
-    let hasCanonicalizer = 1;
+  let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 
+  let builders =
+      [OpBuilder<(ins "ValueRange":$inputs, "ValueRange":$outputs,
+           "ArrayAttr":$indexingMaps, "ArrayAttr":$iteratorTypes,
+           CArg<"ThreadType", "ThreadType::Compute">:$singleThreadType,
+           CArg<"ttcore::GridAttr", "nullptr">:$grid,
+           CArg<"ArrayRef<int64_t>", "{}">:$blockFactors)>,
+       OpBuilder<(ins "ValueRange":$inputs, "ValueRange":$outputs,
+           "ArrayAttr":$indexingMaps, "ArrayAttr":$iteratorTypes,
+           "llvm::function_ref<void(OpBuilder&, Location, "
+           "ValueRange)>":$singleThreadRegionBuilder,
+           CArg<"ThreadType", "ThreadType::Compute">:$singleThreadType,
+           CArg<"ttcore::GridAttr", "nullptr">:$grid,
+           CArg<"ArrayRef<int64_t>", "{}">:$blockFactors)>,
+       OpBuilder<(ins "ValueRange":$inputs, "ValueRange":$outputs,
+           "llvm::function_ref<void(OpBuilder&, Location, "
+           "ValueRange)>":$singleThreadRegionBuilder,
+           CArg<"ThreadType", "ThreadType::Compute">:$singleThreadType,
+           CArg<"ttcore::GridAttr", "nullptr">:$grid,
+           CArg<"ArrayRef<int64_t>", "{}">:$blockFactors)>,
+  ];
 
     let builders = [
       OpBuilder<(ins "ValueRange": $inputs,
                      "ValueRange": $outputs,
                      "ArrayAttr": $indexingMaps,
                      "ArrayAttr": $iteratorTypes,
-                     CArg<"ThreadType", "ThreadType::Compute">: $singleThreadType,
+                     CArg<"ThreadType", "ThreadType::Unified">: $singleThreadType,
                      CArg<"ttcore::GridAttr", "nullptr">: $grid,
                      CArg<"ArrayRef<int64_t>", "{}">: $blockFactors)>,
       OpBuilder<(ins "ValueRange": $inputs,
@@ -199,13 +272,13 @@ def D2M_GenericOp : D2M_Op<"generic",
                      "ArrayAttr": $indexingMaps,
                      "ArrayAttr": $iteratorTypes,
                      "llvm::function_ref<void(OpBuilder&, Location, ValueRange)>": $singleThreadRegionBuilder,
-                     CArg<"ThreadType", "ThreadType::Compute">: $singleThreadType,
+                     CArg<"ThreadType", "ThreadType::Unified">: $singleThreadType,
                      CArg<"ttcore::GridAttr", "nullptr">: $grid,
                      CArg<"ArrayRef<int64_t>", "{}">: $blockFactors)>,
       OpBuilder<(ins "ValueRange": $inputs,
                      "ValueRange": $outputs,
                      "llvm::function_ref<void(OpBuilder&, Location, ValueRange)>": $singleThreadRegionBuilder,
-                     CArg<"ThreadType", "ThreadType::Compute">: $singleThreadType,
+                     CArg<"ThreadType", "ThreadType::Unified">: $singleThreadType,
                      CArg<"ttcore::GridAttr", "nullptr">: $grid,
                      CArg<"ArrayRef<int64_t>", "{}">: $blockFactors)>,
     ];
@@ -227,14 +300,23 @@ def D2M_GenericOp : D2M_Op<"generic",
       }
       SmallVector<ttcore::IteratorType> getIteratorTypesValue();
       bool isComputeOnlyForm() {
-        auto threads = getThreads();
-        return threads.size() == 1 && mlir::cast<ThreadAttr>(threads[0]).getThreadType() == ThreadType::Compute;
+        for (unsigned i = 0; i < getNumRegions(); ++i) {
+          if (hasComputeOpsInRegion(i)) {
+            return true;
+          }
+        }
+        return false;
       }
       bool isDMAOnlyForm() {
-        return llvm::none_of(getThreads(), [](Attribute attr) {
-          return mlir::cast<d2m::ThreadAttr>(attr).getThreadType() ==
-                d2m::ThreadType::Compute;
-        });
+        if (getNumRegions() == 0) {
+          return false;
+        }
+        for (unsigned i = 0; i < getNumRegions(); ++i) {
+          if (hasComputeOpsInRegion(i)) {
+            return false;
+          }
+        }
+        return true;
       }
       bool isAffineMapForm() { return !getIndexingMaps().empty(); }
       bool isLoweredLoopForm() { return !isAffineMapForm(); }
@@ -252,31 +334,44 @@ def D2M_GenericOp : D2M_Op<"generic",
       ttcore::DeviceAttr getDevice();
       SmallVector<int64_t> getParticipatingLoopDims(int64_t operandIndex);
       SmallVector<int64_t> getNonParticipatingLoopDims(int64_t operandIndex);
+      SmallVector<int64_t> getPhysicalGridShape();
       SmallVector<SmallVector<int64_t>> getOperandShardShapes(bool convertTileToScalar = false);
+      std::optional<SmallVector<int64_t>> computeGridDimConstraints(std::function<bool(ttcore::MetalLayoutAttr, bool)> operandFilterPredicate);
       unsigned getNumLoops();
       unsigned getNumDims();
       AffineMap getIndexingMap(int64_t operandIndex);
+      AffineMap getIndexingMapForOperand(Value operand);
+      AffineMap getOutputIndexingMap();
+      SmallVector<int64_t> getOutputGridDimPositions();
+      int64_t getOperandIndex(Value operand);
       bool hasCompatibleBlocking(GenericOp gOp);
       bool hasSkipOpEltwiseFusionTrait();
       bool hasReduction();
       bool hasMultiUseInputOperand();
       bool isAllParallel();
       bool hasComputeOpsInRegion(unsigned regionIndex = 0);
+      bool isNontriviallyEltwiseFused();
+      static Value findAssocOperand(memref::AllocOp allocOp);
+      static Value findAssocOperand(::mlir::tensor::EmptyOp emptyOp);
+      static Value findAssocCBByOperandIndex(Operation *op, unsigned operandIndex);
+      static Value findAssocCBByOperand(Operation *op, Value operand);
+      bool isScratchInput(int64_t inputIndex) {
+        auto scratchAttr = getScratchInputsAttr();
+        if (!scratchAttr) return false;
+        return llvm::is_contained(scratchAttr.asArrayRef(), inputIndex);
+      }
     }];
 }
 
 // Simple creation op needed by LowerToLayout splitting
 
-def D2M_EmptyOp : D2M_Op<"empty", [
-    MemoryEffects<[MemAlloc]>,
-    DeclareOpInterfaceMethods<BufferizableOpInterface, [
-      "bufferizesToMemoryRead",
-      "bufferizesToMemoryWrite",
-      "bufferize",
-      "getAliasingValues",
-      "getBufferType"
-    ]>
-  ]> {
+def D2M_EmptyOp
+    : D2M_Op<
+          "empty", [MemoryEffects<[MemAlloc]>,
+                    DeclareOpInterfaceMethods<
+                        BufferizableOpInterface,
+                        ["bufferizesToMemoryRead", "bufferizesToMemoryWrite",
+                         "bufferize", "getAliasingValues", "getBufferType"]>]> {
   let summary = "Empty tensor allocation operation (D2M).";
   let description = [{
     Create an uninitialized tensor with the specified shape, element type and encoding.
@@ -284,30 +379,25 @@ def D2M_EmptyOp : D2M_Op<"empty", [
 
   let results = (outs AnyRankedTensor:$result);
 
-  let builders = [
-    OpBuilder<(ins "ArrayRef<int64_t>": $shape, "Type": $elementType, "Attribute": $encoding),
-    [{
+  let builders = [OpBuilder<(ins "ArrayRef<int64_t>":$shape,
+                                "Type":$elementType, "Attribute":$encoding),
+                            [{
       build($_builder, $_state, RankedTensorType::get(shape, elementType, encoding));
     }]>,
-    OpBuilder<(ins "ArrayRef<int64_t>": $shape, "Type": $elementType),
-    [{
+                  OpBuilder<
+                      (ins "ArrayRef<int64_t>":$shape, "Type":$elementType), [{
       build($_builder, $_state, shape, elementType, nullptr);
-    }]>
-  ];
+    }]>];
 
   let assemblyFormat = "`(` `)` attr-dict `:` type($result)";
 }
 
-def D2M_FullOp : D2M_Op<"full", [
-    MemoryEffects<[MemAlloc]>,
-    DeclareOpInterfaceMethods<BufferizableOpInterface, [
-      "bufferizesToMemoryRead",
-      "bufferizesToMemoryWrite",
-      "bufferize",
-      "getAliasingValues",
-      "getBufferType"
-    ]>
-  ]> {
+def D2M_FullOp
+    : D2M_Op<"full", [Pure, DeclareOpInterfaceMethods<
+                                BufferizableOpInterface,
+                                ["bufferizesToMemoryRead",
+                                 "bufferizesToMemoryWrite", "bufferize",
+                                 "getAliasingValues", "getBufferType"]>]> {
   let summary = "Creates a tensor filled with the specified value (D2M).";
   let description = [{
     Tensor operation to create a tensor filled with a specified value.
@@ -315,42 +405,35 @@ def D2M_FullOp : D2M_Op<"full", [
   }];
 
   let arguments = (ins DenseI32ArrayAttr:$shape,
-                       AnyAttrOf<[F32Attr, I32Attr]>:$fill_value);
+      AnyAttrOf<[F32Attr, I32Attr]>:$fill_value);
 
   let results = (outs AnyRankedTensor:$result);
 
-  let builders = [
-    OpBuilder<(ins "Type": $resultType, "Attribute": $fillValue),
-    [{
+  let builders = [OpBuilder<(ins "Type":$resultType, "Attribute":$fillValue),
+                            [{
       RankedTensorType tensorType = mlir::cast<RankedTensorType>(resultType);
       build($_builder, $_state, tensorType, llvm::to_vector_of<int32_t>(tensorType.getShape()), fillValue);
-    }]>
-  ];
+    }]>];
 
   let assemblyFormat = "attr-dict `:` type($result)";
   let hasVerifier = 1;
 }
 
-def D2M_MeshShardOp: D2M_Op<"mesh_shard", [
-    Pure,
-    DeclareOpInterfaceMethods<BufferizableOpInterface, [
-      "bufferizesToMemoryRead",
-      "bufferizesToMemoryWrite",
-      "bufferize",
-      "getAliasingValues",
-      "getBufferType"
-    ]>
-  ]> {
+def D2M_MeshShardOp
+    : D2M_Op<"mesh_shard",
+             [Pure, DeclareOpInterfaceMethods<
+                        BufferizableOpInterface,
+                        ["bufferizesToMemoryRead", "bufferizesToMemoryWrite",
+                         "bufferize", "getAliasingValues", "getBufferType"]>]> {
   let summary = "Mesh shard operation (D2M).";
   let description = [{
     MeshShard op shards the inputs (FullToShard) or concatenates the outputs (ShardToFull) for ccl ops.
   }];
 
   let arguments = (ins AnyRankedTensorOrMemRef:$input,
-                       TTCore_MeshShardTypeAttr:$shard_type,
-                       TTCore_MeshShardDirectionAttr:$shard_direction,
-                       DenseI64ArrayAttr:$shard_shape,
-                       DenseI64ArrayAttr:$shard_dims);
+      TTCore_MeshShardTypeAttr:$shard_type,
+      TTCore_MeshShardDirectionAttr:$shard_direction,
+      DenseI64ArrayAttr:$shard_shape, DenseI64ArrayAttr:$shard_dims);
 
   let results = (outs AnyRankedTensorOrMemRef:$result);
 

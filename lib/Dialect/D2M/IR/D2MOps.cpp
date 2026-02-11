@@ -15,12 +15,17 @@
 
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
+
+#include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #define GET_OP_CLASSES
 #include "ttmlir/Dialect/D2M/IR/D2MOps.cpp.inc"
@@ -62,7 +67,9 @@ mlir::LogicalResult d2m::EmptyOp::bufferize(
 
   // Don't bufferize if tensor has a ttnn_layout; lowering to ttnn generic.
   if (options.allowUnknownOps &&
-      mlir::isa<ttnn::TTNNLayoutAttr>(getResult().getType().getEncoding())) {
+      (mlir::isa<ttnn::TTNNLayoutAttr>(getResult().getType().getEncoding()) ||
+       mlir::isa<ttnn::TTNNNDLayoutAttr>(
+           getResult().getType().getEncoding()))) {
     return success();
   }
   ::llvm::SmallVector<mlir::Value> invocationStack;
@@ -107,6 +114,11 @@ d2m::FullOp::bufferize(mlir::RewriterBase &rewriter,
                        const mlir::bufferization::BufferizationOptions &options,
                        mlir::bufferization::BufferizationState &state) {
   ::llvm::SmallVector<mlir::Value> invocationStack;
+  // Same as d2m::empty, don't bufferize if tensor has a ttnn_layout.
+  if (options.allowUnknownOps &&
+      mlir::isa<ttnn::TTNNLayoutAttr>(getResult().getType().getEncoding())) {
+    return mlir::success();
+  }
   auto memrefType = mlir::cast<mlir::MemRefType>(
       getBufferType(getResult(), options, state, invocationStack).value());
 
@@ -154,7 +166,7 @@ mlir::LogicalResult d2m::MeshShardOp::bufferize(
     mlir::RewriterBase &rewriter,
     const mlir::bufferization::BufferizationOptions &options,
     mlir::bufferization::BufferizationState &state) {
-
+  // NOLINTBEGIN(clang-analyzer-core.StackAddressEscape)
   if (mlir::isa<::mlir::MemRefType>(getInput().getType())) {
     return failure();
   }
@@ -176,6 +188,7 @@ mlir::LogicalResult d2m::MeshShardOp::bufferize(
       getShardDirection(), getShardShape(), getShardDims());
 
   return success();
+  // NOLINTEND(clang-analyzer-core.StackAddressEscape)
 }
 
 mlir::FailureOr<mlir::bufferization::BufferLikeType>
@@ -301,70 +314,6 @@ verifyLayoutOp(mlir::Operation *op, const char *aName, const char *bName,
                         /*checkSameShardShape*/ false);
 }
 
-// ToLayoutOp utility methods
-ToLayoutOp::CompoundComponents ToLayoutOp::compoundComponents() {
-  CompoundComponents components;
-
-  auto inputType = getInput().getType();
-  auto outputType = getOutput().getType();
-
-  TT_assertv(mlir::isa<mlir::RankedTensorType>(inputType),
-             "ToLayoutOp::compoundComponents() is only supported on tensors.");
-
-  auto inputTensor = mlir::cast<mlir::RankedTensorType>(inputType);
-  auto outputTensor = mlir::cast<mlir::RankedTensorType>(outputType);
-
-  ttcore::MetalLayoutAttr inputLayout =
-      mlir::dyn_cast_if_present<ttcore::MetalLayoutAttr>(
-          inputTensor.getEncoding());
-  ttcore::MetalLayoutAttr outputLayout =
-      mlir::dyn_cast_if_present<ttcore::MetalLayoutAttr>(
-          outputTensor.getEncoding());
-
-  const bool hasInputLayout = inputLayout != nullptr;
-  const bool hasOutputLayout = outputLayout != nullptr;
-
-  // Layout versus no layout special case.
-  if (hasInputLayout != hasOutputLayout) {
-    // Always treat this as purely a host <-> device transition.
-    components.isMemorySpaceChange = true;
-    components.isGridChange = false;
-    components.isFormatChange =
-        inputTensor.getElementType() != outputTensor.getElementType();
-    components.isLayoutChange = false;
-    return components;
-  }
-
-  // Both lack layouts special case--purely host-side operation.
-  if (!hasInputLayout && !hasOutputLayout) {
-    components.isMemorySpaceChange = false;
-    components.isGridChange = false;
-    components.isLayoutChange = false;
-    components.isFormatChange =
-        inputTensor.getElementType() != outputTensor.getElementType();
-    return components;
-  }
-
-  // Both have layouts--do a full comparison.
-  components.isMemorySpaceChange =
-      inputLayout.getMemorySpace() != outputLayout.getMemorySpace();
-
-  auto inputGrid = inputLayout.getGridShape(inputTensor);
-  auto outputGrid = outputLayout.getGridShape(outputTensor);
-  components.isGridChange = inputGrid != outputGrid;
-
-  components.isFormatChange =
-      inputTensor.getElementType() != outputTensor.getElementType();
-
-  // Check layout (collapsed intervals and alignments).
-  components.isLayoutChange =
-      inputLayout.getNormalizedIntervals() !=
-          outputLayout.getNormalizedIntervals() ||
-      inputLayout.getDimAlignments() != outputLayout.getDimAlignments();
-
-  return components;
-}
-
 mlir::LogicalResult
 ToLayoutOp::fold(FoldAdaptor,
                  llvm::SmallVectorImpl<::mlir::OpFoldResult> &results) {
@@ -377,38 +326,6 @@ ToLayoutOp::fold(FoldAdaptor,
     return mlir::success();
   }
   return mlir::failure();
-}
-
-bool ToLayoutOp::isHostToDevice() {
-  const bool hostInput =
-      mlir::cast<mlir::RankedTensorType>(getInput().getType()).getEncoding() ==
-          nullptr ||
-      mlir::isa<mlir::tt::ttcore::TensorMeshAttr>(
-          mlir::cast<mlir::RankedTensorType>(getInput().getType())
-              .getEncoding());
-  const bool hostOutput =
-      mlir::cast<mlir::RankedTensorType>(getOutput().getType()).getEncoding() ==
-          nullptr ||
-      mlir::isa<mlir::tt::ttcore::TensorMeshAttr>(
-          mlir::cast<mlir::RankedTensorType>(getOutput().getType())
-              .getEncoding());
-  return hostInput && !hostOutput;
-}
-
-bool ToLayoutOp::isDeviceToHost() {
-  const bool hostInput =
-      mlir::cast<mlir::RankedTensorType>(getInput().getType()).getEncoding() ==
-          nullptr ||
-      mlir::isa<mlir::tt::ttcore::TensorMeshAttr>(
-          mlir::cast<mlir::RankedTensorType>(getInput().getType())
-              .getEncoding());
-  const bool hostOutput =
-      mlir::cast<mlir::RankedTensorType>(getOutput().getType()).getEncoding() ==
-          nullptr ||
-      mlir::isa<mlir::tt::ttcore::TensorMeshAttr>(
-          mlir::cast<mlir::RankedTensorType>(getOutput().getType())
-              .getEncoding());
-  return !hostInput && hostOutput;
 }
 
 void ToLayoutOp::getEffects(
@@ -481,48 +398,9 @@ ToLayoutOp::bufferize(mlir::RewriterBase &rewriter,
     return maybeOutput;
   }
 
-  // For unaligned H2D, copy the unaligned host tensor to an aligned & padded
-  // bounce buffer, then write to the device.
-  if (isHostToDevice()) {
-    llvm::SmallVector<mlir::Value> invocationStack;
-    MemRefType alignedHostMemref = mlir::cast<MemRefType>(
-        *getBufferType(getInput(), options, state, invocationStack));
-
-    if (mlir::cast<ttcore::HostLayoutAttr>(alignedHostMemref.getLayout())
-            .isPadded()) {
-      auto alignedHostTensor =
-          rewriter.create<memref::AllocOp>(getLoc(), alignedHostMemref);
-      rewriter.create<memref::CopyOp>(getLoc(), *maybeInput, alignedHostTensor);
-      maybeInput = alignedHostTensor.getResult();
-    }
-  }
-
-  // NOLINTBEGIN(clang-analyzer-core.StackAddressEscape)
-  auto toLayoutOp =
-      rewriter.create<ToLayoutOp>(getLoc(), TypeRange(), *maybeInput,
-                                  *maybeOutput, getLayout().value_or(nullptr));
-  // NOLINTEND(clang-analyzer-core.StackAddressEscape)
-
-  // For unaligned D2H, read the device tensor to an aligned & padded bounce
-  // buffer, then do strided memcpy to copy the data into the unaligned tensor.
-  if (isDeviceToHost()) {
-    llvm::SmallVector<mlir::Value> invocationStack;
-    MemRefType alignedHostMemref = mlir::cast<MemRefType>(
-        *getBufferType(getOutput(), options, state, invocationStack));
-
-    auto host_layout =
-        mlir::dyn_cast<ttcore::HostLayoutAttr>(alignedHostMemref.getLayout());
-    if (host_layout && host_layout.isPadded()) {
-      rewriter.setInsertionPoint(toLayoutOp);
-      auto alignedHostTensor =
-          rewriter.create<memref::AllocOp>(getLoc(), alignedHostMemref);
-
-      rewriter.setInsertionPointAfter(toLayoutOp);
-      rewriter.create<memref::CopyOp>(getLoc(), alignedHostTensor,
-                                      *maybeOutput);
-      toLayoutOp.getOutputMutable().assign(alignedHostTensor);
-    }
-  }
+  // ToLayoutOp is now only for device-to-device transfers. Host transfers
+  // use ToDeviceOp and ToHostOp instead.
+  rewriter.create<ToLayoutOp>(getLoc(), TypeRange(), *maybeInput, *maybeOutput);
 
   mlir::bufferization::replaceOpWithBufferizedValues(rewriter, *this,
                                                      *maybeOutput);
@@ -544,6 +422,302 @@ ToLayoutOp::getBufferType(mlir::Value value,
                           const mlir::bufferization::BufferizationOptions &,
                           const mlir::bufferization::BufferizationState &,
                           ::llvm::SmallVector<mlir::Value> &) {
+  // ToLayoutOp is now only for device-to-device transfers, no layout override
+  // needed.
+  return ttcore::getBufferType(value.getType(), /*isView=*/false);
+}
+
+bool ToLayoutOp::isHostToDevice() {
+  const bool hostInput =
+      mlir::cast<mlir::RankedTensorType>(getInput().getType()).getEncoding() ==
+          nullptr ||
+      mlir::isa<mlir::tt::ttcore::TensorMeshAttr>(
+          mlir::cast<mlir::RankedTensorType>(getInput().getType())
+              .getEncoding());
+  const bool hostOutput =
+      mlir::cast<mlir::RankedTensorType>(getOutput().getType()).getEncoding() ==
+          nullptr ||
+      mlir::isa<mlir::tt::ttcore::TensorMeshAttr>(
+          mlir::cast<mlir::RankedTensorType>(getOutput().getType())
+              .getEncoding());
+  return hostInput && !hostOutput;
+}
+
+bool ToLayoutOp::isDeviceToHost() {
+  const bool hostInput =
+      mlir::cast<mlir::RankedTensorType>(getInput().getType()).getEncoding() ==
+          nullptr ||
+      mlir::isa<mlir::tt::ttcore::TensorMeshAttr>(
+          mlir::cast<mlir::RankedTensorType>(getInput().getType())
+              .getEncoding());
+  const bool hostOutput =
+      mlir::cast<mlir::RankedTensorType>(getOutput().getType()).getEncoding() ==
+          nullptr ||
+      mlir::isa<mlir::tt::ttcore::TensorMeshAttr>(
+          mlir::cast<mlir::RankedTensorType>(getOutput().getType())
+              .getEncoding());
+  return !hostInput && hostOutput;
+}
+
+//===----------------------------------------------------------------------===//
+// ToDeviceOp
+//===----------------------------------------------------------------------===//
+
+::mlir::LogicalResult ToDeviceOp::verify() {
+  // Skip verification for memrefs (post-bufferization) - let bufferization
+  // handle the semantics.
+  if (mlir::isa<MemRefType>(getInput().getType())) {
+    return success();
+  }
+
+  // Input must be host (no encoding or TensorMeshAttr).
+  auto inputType = mlir::cast<RankedTensorType>(getInput().getType());
+  auto outputType = mlir::cast<RankedTensorType>(getOutput().getType());
+
+  bool hostInput = inputType.getEncoding() == nullptr ||
+                   mlir::isa<ttcore::TensorMeshAttr>(inputType.getEncoding());
+
+  if (!hostInput) {
+    return emitOpError("input must be a host tensor (no encoding or "
+                       "TensorMeshAttr encoding)");
+  }
+
+  // Output must be device (has MetalLayoutAttr).
+  if (!mlir::isa_and_present<ttcore::MetalLayoutAttr>(
+          outputType.getEncoding())) {
+    return emitOpError("output must be a device tensor with MetalLayoutAttr");
+  }
+
+  return success();
+}
+
+void ToDeviceOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  for (OpOperand &operand : getOperation()->getOpOperands()) {
+    if (!llvm::isa<MemRefType>(operand.get().getType())) {
+      continue;
+    }
+    if (operand.getOperandNumber() == 0) {
+      // Input operand case.
+      effects.emplace_back(MemoryEffects::Read::get(), &operand, /*stage*/ 0,
+                           /*effectOnFullRegion*/ true,
+                           SideEffects::DefaultResource::get());
+    } else {
+      // Output operand case.
+      effects.emplace_back(MemoryEffects::Write::get(), &operand, /*stage*/ 0,
+                           /*effectOnFullRegion*/ true,
+                           SideEffects::DefaultResource::get());
+    }
+  }
+}
+
+bool ToDeviceOp::bufferizesToMemoryRead(
+    mlir::OpOperand &operand, const mlir::bufferization::AnalysisState &) {
+  return operand.getOperandNumber() == 0; // Input operand
+}
+
+bool ToDeviceOp::bufferizesToMemoryWrite(
+    mlir::OpOperand &operand, const mlir::bufferization::AnalysisState &) {
+  return operand.getOperandNumber() == 1; // Output operand
+}
+
+mlir::LogicalResult
+ToDeviceOp::bufferize(mlir::RewriterBase &rewriter,
+                      const mlir::bufferization::BufferizationOptions &options,
+                      mlir::bufferization::BufferizationState &state) {
+  if (getNumResults() == 0) {
+    return failure();
+  }
+
+  assert(getNumResults() == 1 && "ToDeviceOp should have exactly one result");
+
+  if (!mlir::isa<::mlir::RankedTensorType>(getResult(0).getType())) {
+    return failure();
+  }
+
+  auto maybeInput =
+      mlir::bufferization::getBuffer(rewriter, getInput(), options, state);
+  if (failed(maybeInput)) {
+    return maybeInput;
+  }
+
+  auto maybeOutput =
+      mlir::bufferization::getBuffer(rewriter, getOutput(), options, state);
+  if (failed(maybeOutput)) {
+    return maybeOutput;
+  }
+
+  // For unaligned H2D, copy the unaligned host tensor to an aligned & padded
+  // bounce buffer, then write to the device.
+  llvm::SmallVector<mlir::Value> invocationStack;
+  MemRefType alignedHostMemref = mlir::cast<MemRefType>(
+      *getBufferType(getInput(), options, state, invocationStack));
+
+  if (mlir::cast<ttcore::HostLayoutAttr>(alignedHostMemref.getLayout())
+          .isPadded()) {
+    auto alignedHostTensor =
+        rewriter.create<memref::AllocOp>(getLoc(), alignedHostMemref);
+    rewriter.create<memref::CopyOp>(getLoc(), *maybeInput, alignedHostTensor);
+    maybeInput = alignedHostTensor.getResult();
+  }
+
+  rewriter.create<ToDeviceOp>(getLoc(), TypeRange(), *maybeInput, *maybeOutput,
+                              getLayout());
+
+  mlir::bufferization::replaceOpWithBufferizedValues(rewriter, *this,
+                                                     *maybeOutput);
+  return success();
+}
+
+mlir::bufferization::AliasingValueList
+ToDeviceOp::getAliasingValues(mlir::OpOperand &operand,
+                              const mlir::bufferization::AnalysisState &) {
+  bufferization::AliasingValueList result;
+  if (operand.getOperandNumber() == 1) { // Output operand aliases with result
+    result.addAlias({getResult(0), bufferization::BufferRelation::Equivalent});
+  }
+  return result;
+}
+
+mlir::FailureOr<mlir::bufferization::BufferLikeType>
+ToDeviceOp::getBufferType(mlir::Value value,
+                          const mlir::bufferization::BufferizationOptions &,
+                          const mlir::bufferization::BufferizationState &,
+                          ::llvm::SmallVector<mlir::Value> &) {
+  return ttcore::getBufferType(value.getType(), /*isView=*/false, getLayout());
+}
+
+//===----------------------------------------------------------------------===//
+// ToHostOp
+//===----------------------------------------------------------------------===//
+
+::mlir::LogicalResult ToHostOp::verify() {
+  // Skip verification for memrefs (post-bufferization) - let bufferization
+  // handle the semantics.
+  if (mlir::isa<MemRefType>(getInput().getType())) {
+    return success();
+  }
+
+  // Input must be device (has MetalLayoutAttr).
+  auto inputType = mlir::cast<RankedTensorType>(getInput().getType());
+  auto outputType = mlir::cast<RankedTensorType>(getOutput().getType());
+
+  if (!mlir::isa_and_present<ttcore::MetalLayoutAttr>(
+          inputType.getEncoding())) {
+    return emitOpError("input must be a device tensor with MetalLayoutAttr");
+  }
+
+  // Output must be host (no encoding or TensorMeshAttr).
+  bool hostOutput = outputType.getEncoding() == nullptr ||
+                    mlir::isa<ttcore::TensorMeshAttr>(outputType.getEncoding());
+
+  if (!hostOutput) {
+    return emitOpError("output must be a host tensor (no encoding or "
+                       "TensorMeshAttr encoding)");
+  }
+
+  return success();
+}
+
+void ToHostOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  for (OpOperand &operand : getOperation()->getOpOperands()) {
+    if (!llvm::isa<MemRefType>(operand.get().getType())) {
+      continue;
+    }
+    if (operand.getOperandNumber() == 0) {
+      // Input operand case.
+      effects.emplace_back(MemoryEffects::Read::get(), &operand, /*stage*/ 0,
+                           /*effectOnFullRegion*/ true,
+                           SideEffects::DefaultResource::get());
+    } else {
+      // Output operand case.
+      effects.emplace_back(MemoryEffects::Write::get(), &operand, /*stage*/ 0,
+                           /*effectOnFullRegion*/ true,
+                           SideEffects::DefaultResource::get());
+    }
+  }
+}
+
+bool ToHostOp::bufferizesToMemoryRead(
+    mlir::OpOperand &operand, const mlir::bufferization::AnalysisState &) {
+  return operand.getOperandNumber() == 0;
+}
+
+bool ToHostOp::bufferizesToMemoryWrite(
+    mlir::OpOperand &operand, const mlir::bufferization::AnalysisState &) {
+  return operand.getOperandNumber() == 1;
+}
+
+mlir::LogicalResult
+ToHostOp::bufferize(mlir::RewriterBase &rewriter,
+                    const mlir::bufferization::BufferizationOptions &options,
+                    mlir::bufferization::BufferizationState &state) {
+  if (getNumResults() == 0) {
+    return failure();
+  }
+
+  assert(getNumResults() == 1 && "ToHostOp should have exactly one result");
+
+  if (!mlir::isa<::mlir::RankedTensorType>(getResult(0).getType())) {
+    return failure();
+  }
+
+  auto maybeInput =
+      mlir::bufferization::getBuffer(rewriter, getInput(), options, state);
+  if (failed(maybeInput)) {
+    return maybeInput;
+  }
+
+  auto maybeOutput =
+      mlir::bufferization::getBuffer(rewriter, getOutput(), options, state);
+  if (failed(maybeOutput)) {
+    return maybeOutput;
+  }
+
+  // For unaligned D2H, read the device tensor to an aligned & padded bounce
+  // buffer, then do strided memcpy to copy the data into the unaligned tensor.
+  llvm::SmallVector<mlir::Value> invocationStack;
+  MemRefType alignedHostMemref = mlir::cast<MemRefType>(
+      *getBufferType(getOutput(), options, state, invocationStack));
+
+  auto hostLayout =
+      mlir::dyn_cast<ttcore::HostLayoutAttr>(alignedHostMemref.getLayout());
+  if (hostLayout && hostLayout.isPadded()) {
+    auto alignedHostTensor =
+        rewriter.create<memref::AllocOp>(getLoc(), alignedHostMemref);
+
+    rewriter.create<ToHostOp>(getLoc(), TypeRange(), *maybeInput,
+                              alignedHostTensor, getLayout());
+
+    rewriter.create<memref::CopyOp>(getLoc(), alignedHostTensor, *maybeOutput);
+  } else {
+    rewriter.create<ToHostOp>(getLoc(), TypeRange(), *maybeInput, *maybeOutput,
+                              getLayout());
+  }
+
+  mlir::bufferization::replaceOpWithBufferizedValues(rewriter, *this,
+                                                     *maybeOutput);
+  return success();
+}
+
+mlir::bufferization::AliasingValueList
+ToHostOp::getAliasingValues(mlir::OpOperand &operand,
+                            const mlir::bufferization::AnalysisState &) {
+  bufferization::AliasingValueList result;
+  if (operand.getOperandNumber() == 1) { // Output operand aliases with result
+    result.addAlias({getResult(0), bufferization::BufferRelation::Equivalent});
+  }
+  return result;
+}
+
+mlir::FailureOr<mlir::bufferization::BufferLikeType>
+ToHostOp::getBufferType(mlir::Value value,
+                        const mlir::bufferization::BufferizationOptions &,
+                        const mlir::bufferization::BufferizationState &,
+                        ::llvm::SmallVector<mlir::Value> &) {
   return ttcore::getBufferType(value.getType(), /*isView=*/false, getLayout());
 }
 
@@ -597,6 +771,7 @@ mlir::LogicalResult d2m::StreamLayoutOp::bufferize(
 mlir::bufferization::AliasingValueList d2m::StreamLayoutOp::getAliasingValues(
     mlir::OpOperand &, const mlir::bufferization::AnalysisState &) {
   bufferization::AliasingValueList result;
+  result.addAlias({getResult(), bufferization::BufferRelation::Equivalent});
   return result;
 }
 
@@ -639,7 +814,7 @@ mlir::LogicalResult StreamLayoutOp::verify() {
       *this, "input", "storage", getInput().getType(), getStorage().getType(),
       /*checkSameElementType*/ true,
       /*checkSameMemorySpace*/ false,
-      /*checkSameRank*/ true,
+      /*checkSameRank*/ false,
       /*checkSameGridShape*/ false,
       /*checkSameShardShape*/ false);
   if (failed(inputStorageVerification)) {
@@ -661,7 +836,7 @@ mlir::LogicalResult StreamLayoutOp::verify() {
       *this, "input", "result", getInput().getType(), getResult().getType(),
       /*checkSameElementType*/ true,
       /*checkSameMemorySpace*/ true,
-      /*checkSameRank*/ true,
+      /*checkSameRank*/ false,
       /*checkSameGridShape*/ false,
       /*checkSameShardShape*/ false);
   if (failed(inputResultVerification)) {
@@ -701,21 +876,63 @@ mlir::LogicalResult d2m::ViewLayoutOp::verify() {
     }
     // Can change shard shape for tiled <-> untiled
   } else {
-    // For regular reblocking, verify it's valid; total elements must match.
-    int64_t inputElements = 1, outputElements = 1;
-    for (auto d : inputType.getShape()) {
-      inputElements *= d;
-    }
-    for (auto d : resultType.getShape()) {
-      outputElements *= d;
-    }
-    if (inputElements != outputElements) {
-      return emitOpError("view must preserve total number of elements");
+    // For affine map-based views, verify logical shapes are preserved.
+    // Device tensor shapes can differ (grid redistribution, alignment changes),
+    // but the underlying logical data must be the same.
+
+    auto inputTensor = mlir::dyn_cast<mlir::RankedTensorType>(inputType);
+    auto resultTensor = mlir::dyn_cast<mlir::RankedTensorType>(resultType);
+
+    if (inputTensor && resultTensor) {
+      auto inputLayout =
+          mlir::dyn_cast_if_present<mlir::tt::ttcore::MetalLayoutAttr>(
+              inputTensor.getEncoding());
+      auto resultLayout =
+          mlir::dyn_cast_if_present<mlir::tt::ttcore::MetalLayoutAttr>(
+              resultTensor.getEncoding());
+
+      if (inputLayout && resultLayout) {
+        // Both have layouts: verify logical shapes match.
+        if (inputLayout.getLogicalShape() != resultLayout.getLogicalShape()) {
+          return emitOpError("view must preserve logical shape");
+        }
+      } else if (!inputLayout && !resultLayout) {
+        // Neither has layout: verify device tensor shapes match.
+        int64_t inputElements = 1, outputElements = 1;
+        for (auto d : inputType.getShape()) {
+          inputElements *= d;
+        }
+        for (auto d : resultType.getShape()) {
+          outputElements *= d;
+        }
+        if (inputElements != outputElements) {
+          return emitOpError("view must preserve total number of elements");
+        }
+      }
     }
 
     // We also should not change element type unless reinterpretting.
     if (inputType.getElementType() != resultType.getElementType()) {
       return emitOpError("view must not change dtype");
+    }
+
+    if (auto inputTensor = mlir::dyn_cast<mlir::RankedTensorType>(inputType)) {
+      auto resultTensor = mlir::cast<mlir::RankedTensorType>(resultType);
+      auto inputLayout = mlir::cast<mlir::tt::ttcore::MetalLayoutAttr>(
+          inputTensor.getEncoding());
+      auto resultLayout = mlir::cast<mlir::tt::ttcore::MetalLayoutAttr>(
+          resultTensor.getEncoding());
+      if (inputLayout.getLogicalShape() != resultLayout.getLogicalShape()) {
+        return emitOpError("view cannot change logical shape");
+      }
+
+      if (inputLayout.getOobVal() != resultLayout.getOobVal()) {
+        return emitOpError("view cannot change oob_val");
+      }
+
+      if (inputLayout.getMemorySpace() != resultLayout.getMemorySpace()) {
+        return emitOpError("view cannot change memory space");
+      }
     }
   }
 
@@ -771,6 +988,7 @@ mlir::LogicalResult d2m::ViewLayoutOp::bufferize(
 mlir::bufferization::AliasingValueList d2m::ViewLayoutOp::getAliasingValues(
     mlir::OpOperand &operand, const mlir::bufferization::AnalysisState &) {
   bufferization::AliasingValueList result;
+  result.addAlias({getResult(), bufferization::BufferRelation::Equivalent});
   return result;
 }
 
@@ -782,28 +1000,78 @@ d2m::ViewLayoutOp::getBufferType(
   return ttcore::getBufferType(value.getType(), /*isView=*/true);
 }
 
+bool d2m::ViewLayoutOp::isReblockOnly() {
+  mlir::AffineMap reblockMap = ttmlir::utils::calculateReblockMap(
+      mlir::cast<mlir::ShapedType>(getInput().getType()).getShape(),
+      mlir::cast<mlir::ShapedType>(getResult().getType()).getShape(),
+      getContext());
+
+  if (auto resultType = mlir::dyn_cast<MemRefType>(getType())) {
+    ttcore::ViewLayoutAttr resultView =
+        mlir::cast<ttcore::ViewLayoutAttr>(resultType.getLayout());
+    return resultView.getAffineMap() == reblockMap;
+  }
+
+  auto resultLayout = mlir::cast<ttcore::MetalLayoutAttr>(
+      mlir::cast<RankedTensorType>(getType()).getEncoding());
+
+  return resultLayout.getIndexAffineMap() == reblockMap;
+}
+
 mlir::OpFoldResult d2m::ViewLayoutOp::fold(FoldAdaptor adaptor) {
+  // Check nop.
+  if (getInput().getType() == getType()) {
+    return getInput();
+  }
+
   ViewLayoutOp consecutiveView = getInput().getDefiningOp<d2m::ViewLayoutOp>();
   if (!consecutiveView) {
+    return nullptr;
+  }
+
+  if (auto inputType = mlir::dyn_cast<MemRefType>(consecutiveView.getType())) {
+    // Replace the input through the consecutive view.
+    setOperand(consecutiveView.getInput());
+
+    auto resultType = mlir::cast<MemRefType>(getType());
+    ttcore::ViewLayoutAttr inputView =
+        mlir::cast<ttcore::ViewLayoutAttr>(inputType.getLayout());
+    ttcore::ViewLayoutAttr resultView =
+        mlir::cast<ttcore::ViewLayoutAttr>(resultType.getLayout());
+    ttcore::ViewLayoutAttr newView = inputView.compose(resultView);
+    getResult().setType(MemRefType::Builder(resultType).setLayout(newView));
+
+    return getResult();
+  }
+
+  // For tensor types, only fold if both are reblock-only views.
+  // This avoids complexities around layout composing affine maps
+  // with a bunch of irreducible operations like floorDiv and mod.
+  if (!consecutiveView.isReblockOnly() || !isReblockOnly()) {
+    return nullptr;
+  }
+
+  // Don't fold through reinterpretLayout views - they legitimately change
+  // logical shape and cannot be skipped.
+  if (consecutiveView.getReinterpretLayout()) {
     return nullptr;
   }
 
   // Replace the input through the consecutive view.
   setOperand(consecutiveView.getInput());
 
-  MemRefType inputType = mlir::dyn_cast<MemRefType>(consecutiveView.getType());
-  if (!inputType) {
-    return getResult();
-  }
-
-  // If we're dealing with memrefs, we need to compose the layouts.
-  MemRefType resultType = mlir::cast<MemRefType>(getType());
-  ttcore::ViewLayoutAttr inputView =
-      mlir::cast<ttcore::ViewLayoutAttr>(inputType.getLayout());
-  ttcore::ViewLayoutAttr resultView =
-      mlir::cast<ttcore::ViewLayoutAttr>(resultType.getLayout());
-  ttcore::ViewLayoutAttr newView = inputView.compose(resultView);
-  getResult().setType(MemRefType::Builder(resultType).setLayout(newView));
+  // Recompute the reblock map from the original input to the final result.
+  mlir::AffineMap reblockMap = ttmlir::utils::calculateReblockMap(
+      mlir::cast<mlir::ShapedType>(consecutiveView.getInput().getType())
+          .getShape(),
+      mlir::cast<mlir::ShapedType>(getType()).getShape(), getContext());
+  auto resultType = mlir::cast<RankedTensorType>(getType());
+  auto resultLayout =
+      mlir::cast<ttcore::MetalLayoutAttr>(resultType.getEncoding());
+  ttcore::MetalLayoutAttr newLayout =
+      resultLayout.withIndexAffineMap(reblockMap);
+  getResult().setType(
+      RankedTensorType::Builder(resultType).setEncoding(newLayout));
 
   return getResult();
 }
@@ -822,27 +1090,56 @@ void d2m::GenericOp::build(mlir::OpBuilder &builder,
   TT_assertv(outputs.size() == 1u, "expected single output");
 
   if (!grid) {
-    auto gridShape = ttcore::getGridShape(outputs[0]);
+    auto output = outputs[0];
+    auto gridShape = ttcore::getGridShape(output);
 
     // Check if output operand has a virtual grid and IS NOT a view. If so,
     // infer a physical grid shape and inverse map for the grid attr such that
     // invMap(physGrid) = virtGrid
-    bool outputIsView = mlir::isa<ViewOpInterface>(outputs[0].getDefiningOp());
-    auto layout = ttcore::getDeviceLayout(
-        mlir::dyn_cast<ShapedType>(outputs[0].getType()));
+    auto layout =
+        ttcore::getDeviceLayout(mlir::dyn_cast<ShapedType>(output.getType()));
     auto metalLayout = mlir::dyn_cast<ttcore::MetalLayoutAttr>(layout);
-    if (!outputIsView && metalLayout &&
-        !metalLayout.getIndexAffineMap().isEmpty()) {
 
-      // Use the implied physical grid shape of the output tensor to generate
-      // the required inverse mapping from the virtual grid to the physical
-      // grid.
-      auto shapedType = mlir::cast<ShapedType>(outputs[0].getType());
-      auto physicalGridShape = metalLayout.getPhysicalGridShape(shapedType);
-      auto [_, invMap] = ttmlir::d2m::utils::grids::createCoreVirtMaps(
-          builder.getContext(), gridShape, physicalGridShape);
+    // Only consider non-identity index maps for virtualization. Identity maps
+    // and empty maps both represent "no transformation".
+    bool hasNonIdentityIndexMap = false;
+    if (metalLayout) {
+      auto indexMap = metalLayout.getIndexAffineMap();
+      hasNonIdentityIndexMap = !indexMap.isEmpty() && !indexMap.isIdentity();
+    }
 
-      grid = builder.getAttr<ttcore::GridAttr>(gridShape, invMap);
+    if (metalLayout && hasNonIdentityIndexMap) {
+
+      // 2D->2D permutation index maps are special case that isn't a standard
+      // reblocking (i.e. reshape), but a _transpose_ of the grid indices.
+      auto indexMap = metalLayout.getIndexAffineMap();
+      constexpr size_t kExpectedDimsFor2DDeviceShape = 2 * 2;
+      bool indexMapIs2DPermutation =
+          indexMap.isPermutation() &&
+          indexMap.getNumResults() == kExpectedDimsFor2DDeviceShape &&
+          indexMap.getNumInputs() == kExpectedDimsFor2DDeviceShape;
+
+      // If the underlying physical grid shape differs from the virtual grid,
+      // assume it is a standard reblocking operation and generate both
+      // forward and inverse maps accordingly using createCoreVirtMaps.
+      SmallVector<int64_t> physGridShape =
+          d2m::utils::getPhysicalGridShape(output);
+      bool virtualReblock = !llvm::equal(gridShape, physGridShape);
+
+      if (indexMapIs2DPermutation) {
+        auto invMap = ttmlir::utils::createGridInverseMapFor2DPermutation(
+            indexMap, gridShape.size(), builder.getContext());
+        grid = builder.getAttr<ttcore::GridAttr>(gridShape, invMap);
+      } else if (virtualReblock) {
+        // True virtualization: map virtual grid to physical hardware
+        auto [_, invMap] = ttmlir::d2m::utils::grids::createCoreVirtMaps(
+            builder.getContext(), gridShape, physGridShape);
+        grid = builder.getAttr<ttcore::GridAttr>(gridShape, invMap);
+      } else {
+        // output aligns with its underlying physical grid shape and has no
+        // permuted indices; no need to have a virtualization mapping.
+        grid = builder.getAttr<ttcore::GridAttr>(gridShape);
+      }
     } else {
       grid = builder.getAttr<ttcore::GridAttr>(gridShape);
     }
@@ -855,7 +1152,7 @@ void d2m::GenericOp::build(mlir::OpBuilder &builder,
           return cast<AffineMapAttr>(attr).getValue();
         }));
     auto flatInverseMap =
-        utils::concatInversePermutationMap(maps, /*reverse=*/true);
+        ttmlir::utils::concatInversePermutationMap(maps, /*reverse=*/true);
 
     SmallVector<int64_t> flattenedOperandGridShapes;
     for (Value v :
@@ -888,7 +1185,8 @@ void d2m::GenericOp::build(mlir::OpBuilder &builder,
       builder.getArrayAttr(builder.getAttr<ThreadAttr>(singleThreadType));
 
   build(builder, state, TypeRange(outputs), inputs, outputs, grid,
-        blockFactorsAttr, indexingMaps, iteratorTypes, threads, 1);
+        blockFactorsAttr, indexingMaps, iteratorTypes, threads,
+        /*scratch_inputs=*/nullptr, 1);
 }
 
 void d2m::GenericOp::build(
@@ -903,8 +1201,33 @@ void d2m::GenericOp::build(
   llvm::SmallVector<Type> blockTypes =
       llvm::map_to_vector(TypeRange(state.operands), [&](Type t) -> Type {
         mlir::RankedTensorType tensorType = mlir::cast<RankedTensorType>(t);
-        auto layout =
-            mlir::cast<ttcore::MetalLayoutAttr>(tensorType.getEncoding());
+        auto layout = mlir::dyn_cast_if_present<ttcore::MetalLayoutAttr>(
+            tensorType.getEncoding());
+
+        // If the operand has ViewLayoutAttr (from StreamLayoutOp), get the
+        // layout from the underlying storage.
+        if (!layout) {
+          if (auto viewAttr = mlir::dyn_cast_if_present<ttcore::ViewLayoutAttr>(
+                  tensorType.getEncoding())) {
+            // Find the defining StreamLayoutOp to get its storage layout.
+            for (auto operand : state.operands) {
+              if (operand.getType() == t) {
+                if (auto streamOp =
+                        operand.getDefiningOp<d2m::StreamLayoutOp>()) {
+                  auto storageType = mlir::cast<RankedTensorType>(
+                      streamOp.getStorage().getType());
+                  layout = mlir::dyn_cast_if_present<ttcore::MetalLayoutAttr>(
+                      storageType.getEncoding());
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        assert(
+            layout &&
+            "Expected MetalLayoutAttr or ViewLayoutAttr with StreamLayoutOp");
         auto shardShape = layout.getShardShape(tensorType);
         return d2m::CBType::get(mlir::RankedTensorType::get(
             shardShape, tensorType.getElementType()));
@@ -1020,6 +1343,12 @@ static mlir::LogicalResult verifyAffineBlocking(
     llvm::function_ref<mlir::InFlightDiagnostic()> diagFn) {
   assert(indexingMaps.size() == shapes.size());
 
+  // Skip verification if blockingFactors is empty (lowered loop form after
+  // GenerateOuterLoops).
+  if (blockingFactors.empty()) {
+    return mlir::success();
+  }
+
   // Invert the opGridIndexingMap. e.g. matmul map might be:
   //   (m, n, k) -> (m, n)
   //
@@ -1119,6 +1448,11 @@ static mlir::LogicalResult verifyAffineBlocking(
     }
   }
 
+  // Determine if any outputs are views or streams.
+  bool outputIsViewOrStream = llvm::any_of(getOutputs(), [](Value output) {
+    return output.getDefiningOp<ViewOpInterface>() != nullptr;
+  });
+
   if (!getGrid().getMapping().isEmpty()) {
 
     if (getGrid().getMapping().getNumInputs() != 2ul) {
@@ -1129,56 +1463,78 @@ static mlir::LogicalResult verifyAffineBlocking(
     // Generic op with defined physical->virtual mapping in its grid attr should
     // have output operand(s) with a virtual->physical mapping defined in the
     // layout attr.
-    for (auto output : getOutputs()) {
+    for (Value output : getOutputs()) {
       mlir::ShapedType outputType =
           mlir::cast<mlir::ShapedType>(output.getType());
 
-      std::optional<AffineMap> maybeFwdMap =
-          ttcore::getDeviceLayout(outputType).getVirtualizationMapIfExists();
-      if (!maybeFwdMap) {
-        return emitOpError(
-            "GenericOp with virtual grid attribute must have an output operand "
-            "with a non-empty virtual grid mapping.");
-      }
-      AffineMap fwdMap = *maybeFwdMap;
-
-      // Drop the shard dim results from the virtual grid mapping.
-      if (fwdMap.getNumResults() % 2 != 0) {
-        return emitOpError("GenericOp output operand's virtual grid mapping "
-                           "must have an even number of results.");
-      }
-
-      fwdMap = ttmlir::utils::affineMapDropBackResults(
-          fwdMap, fwdMap.getNumResults() / 2);
-      // first result is deviceID, so drop it
-      auto invMap = getGrid().getMapping().dropResult(0);
-
-      if (invMap.getNumInputs() != fwdMap.getNumResults()) {
-        return emitOpError(
-            "GenericOp grid and output operand mapping functions do not "
-            "compose (mismatched number of inputs and results).");
-      }
-
-      // Check roundtrip consistency between physical->virtual and
-      // virtual->physical mappings; inv(fwd(shape)) == shape.
-      auto roundtripMap = invMap.compose(fwdMap);
-
-      bool success = true;
-      auto virtGridShape = getGrid().getShape();
-      ttmlir::utils::sample(virtGridShape, [&](ArrayRef<int64_t> point) {
-        // Pad point with dummy shard dims to align with expected fwdMap args.
-        SmallVector<int64_t> dummyShardDims(point.size(), 0);
-        SmallVector<int64_t> pointWithDummyShardDims = llvm::to_vector(
-            llvm::concat<int64_t>(SmallVector<int64_t>(point), dummyShardDims));
-
-        auto roundtripPoint = roundtripMap.compose(pointWithDummyShardDims);
-        if (roundtripPoint != point) {
-          success = false;
+      // Only do roundtrip consistency check if the output is physical.
+      // Streaming relaxes the requirement of aligning each compute worker with
+      // the actual physical grid.
+      if (!outputIsViewOrStream) {
+        std::optional<AffineMap> maybeFwdMap =
+            ttcore::getDeviceLayout(outputType).getVirtualizationMapIfExists();
+        if (!maybeFwdMap) {
+          return emitOpError("GenericOp with virtual grid attribute must have "
+                             "an output operand "
+                             "with a non-empty virtual grid mapping.");
         }
-      });
-      if (!success) {
-        return emitOpError(
-            "roundtrip virtual grid mapping consistency check failed");
+        AffineMap fwdMap = *maybeFwdMap;
+
+        fwdMap = ttmlir::utils::affineMapDropBackResults(
+            fwdMap, fwdMap.getNumResults() - 2);
+
+        // first result is deviceID, so drop it.
+        AffineMap invMap = getGrid().getMapping().dropResult(0);
+
+        if (invMap.getNumInputs() != fwdMap.getNumResults()) {
+          return emitOpError(
+              "GenericOp grid and output operand mapping functions do not "
+              "compose (mismatched number of inputs and results).");
+        }
+
+        // Check roundtrip consistency between physical->virtual and
+        // virtual->physical mappings; inv(fwd(shape)) == shape.
+        AffineMap roundtripMap = invMap.compose(fwdMap);
+
+        bool success = true;
+        ArrayRef<int64_t> virtGridShape = getGrid().getShape();
+        ttmlir::utils::sample(virtGridShape, [&](ArrayRef<int64_t> point) {
+          // Pad point with dummy shard dims to align with expected fwdMap args.
+          SmallVector<int64_t> dummyShardDims(point.size(), 0);
+          SmallVector<int64_t> pointWithDummyShardDims =
+              llvm::to_vector(llvm::concat<int64_t>(SmallVector<int64_t>(point),
+                                                    dummyShardDims));
+
+          SmallVector<int64_t, 4> roundtripPoint =
+              roundtripMap.compose(pointWithDummyShardDims);
+          if (roundtripPoint != point) {
+            success = false;
+          }
+        });
+        if (!success) {
+          return emitOpError(
+              "roundtrip virtual grid mapping consistency check failed");
+        }
+      } else {
+        // For view outputs, verify that the inverse map applied to the physical
+        // grid shape produces a virtual grid shape matching the output's grid
+        // shape.
+        SmallVector<int64_t> physicalGridShape =
+            d2m::utils::getPhysicalGridShape(output);
+
+        // Drop the deviceID result (first result) from the inverse map.
+        AffineMap invMap = getGrid().getMapping().dropResult(0);
+
+        SmallVector<int64_t> impliedVirtShape =
+            ttmlir::utils::evalShape(invMap, physicalGridShape);
+
+        ArrayRef<int64_t> outputGridShape = ttcore::getGridShape(output);
+
+        if (SmallVector<int64_t>(outputGridShape) != impliedVirtShape) {
+          return emitOpError(
+              "view output grid shape does not match implied virtual "
+              "grid shape from physical grid and inverse mapping");
+        }
       }
     }
   }
@@ -1190,8 +1546,8 @@ static mlir::LogicalResult verifyAffineBlocking(
         "all indexing maps must have the same number of dimensions");
   }
 
-  auto numIterators = getIteratorTypes().size();
-  auto blockFactors = getBlockFactorsValue();
+  size_t numIterators = getIteratorTypes().size();
+  SmallVector<int64_t> blockFactors = getBlockFactorsValue();
   if (numIterators > 0) {
     if (blockFactors.size() != numIterators) {
       return emitOpError("number of block factors[")
@@ -1206,6 +1562,41 @@ static mlir::LogicalResult verifyAffineBlocking(
                  (rankedTensorType && rankedTensorType.getEncoding());
   SmallVector<AffineMap> indexingMaps = getIndexingMapsValue();
   if (hasGrid && !indexingMaps.empty()) {
+    // Validate that all operands have device layouts before calling
+    // getOperandGridShapes(), which assumes layouts are present
+    for (Value operand : getOperands()) {
+      auto result =
+          llvm::TypeSwitch<Type, LogicalResult>(operand.getType())
+              .Case<MemRefType>([&](MemRefType memrefType) -> LogicalResult {
+                if (!mlir::dyn_cast<ttcore::DeviceLayoutInterface>(
+                        memrefType.getLayout())) {
+                  return emitOpError("memref operand must have a device layout "
+                                     "attribute "
+                                     "(e.g., #ttcore.shard, #ttcore.view, or "
+                                     "#ttcore.interleaved), "
+                                     "but got: ")
+                         << memrefType;
+                }
+                return success();
+              })
+              .Case<RankedTensorType>(
+                  [&](RankedTensorType tensorType) -> LogicalResult {
+                    if (!mlir::dyn_cast<ttcore::MetalLayoutAttr>(
+                            tensorType.getEncoding())) {
+                      return emitOpError("tensor operand must have a metal "
+                                         "layout encoding, "
+                                         "but got: ")
+                             << tensorType;
+                    }
+                    return success();
+                  })
+              .Default([](Type) { return success(); });
+
+      if (failed(result)) {
+        return failure();
+      }
+    }
+
     auto emitDiag = [&]() -> InFlightDiagnostic { return this->emitOpError(); };
     SmallVector<SmallVector<int64_t>> gridShapes = getOperandGridShapes();
     LogicalResult gridResult = verifyAffineShapesPermutation(
@@ -1457,6 +1848,37 @@ mlir::AffineMap d2m::GenericOp::getIndexingMap(int64_t operandIndex) {
   return getIndexingMapsValue()[operandIndex];
 }
 
+AffineMap d2m::GenericOp::getIndexingMapForOperand(Value operand) {
+  for (unsigned i = 0; i < getNumOperands(); ++i) {
+    if (getOperand(i) == operand) {
+      return getIndexingMap(i);
+    }
+  }
+  llvm_unreachable("Operand not found in GenericOp");
+}
+
+AffineMap d2m::GenericOp::getOutputIndexingMap() {
+  TT_assertv(getNumDpsInits() == 1,
+             "getOutputIndexingMap expects exactly one output operand");
+  return getIndexingMapForOperand(getOutputs().front());
+}
+
+mlir::SmallVector<int64_t> d2m::GenericOp::getOutputGridDimPositions() {
+  TT_assertv(getNumDpsInits() == 1,
+             "getOutputGridDimPositions expects exactly one output operand");
+  auto outputOperandIndex = getOperandIndex(getOutputs().front());
+  return getParticipatingLoopDims(outputOperandIndex);
+}
+
+int64_t d2m::GenericOp::getOperandIndex(Value operand) {
+  for (unsigned i = 0; i < getNumOperands(); ++i) {
+    if (getOperand(i) == operand) {
+      return i;
+    }
+  }
+  llvm_unreachable("Operand not found in GenericOp");
+}
+
 mlir::SmallVector<mlir::AffineMap> d2m::GenericOp::getIndexingMapsValue() {
   return llvm::map_to_vector(getIndexingMaps(), [](Attribute a) {
     return mlir::cast<AffineMapAttr>(a).getValue();
@@ -1480,7 +1902,7 @@ mlir::SmallVector<int64_t> d2m::GenericOp::getFullBlockFactors() {
   auto maps = getIndexingMapsValue();
   // Priority doesn't matter here, so reverse can be false.
   auto flatInverseMap =
-      utils::concatInversePermutationMap(maps, /*reverse=*/false);
+      ttmlir::utils::concatInversePermutationMap(maps, /*reverse=*/false);
 
   SmallVector<int64_t> flattenedOperandShardShapes;
   for (Value v : getOperands()) {
@@ -1513,13 +1935,14 @@ d2m::GenericOp::getOperandGridShapes() {
     auto memrefType = mlir::dyn_cast<MemRefType>(operand.getType());
     if (memrefType) {
       mlir::tt::ttcore::DeviceLayoutInterface layout =
-          mlir::dyn_cast<mlir::tt::ttcore::DeviceLayoutInterface>(
+          mlir::cast<mlir::tt::ttcore::DeviceLayoutInterface>(
               memrefType.getLayout());
       gridShapes.emplace_back(layout.getGridShape(memrefType));
     } else {
       auto tensorType = mlir::cast<RankedTensorType>(operand.getType());
       ttcore::MetalLayoutAttr layout =
           mlir::cast<ttcore::MetalLayoutAttr>(tensorType.getEncoding());
+
       gridShapes.emplace_back(layout.getGridShape(tensorType));
     }
   }
@@ -1544,6 +1967,8 @@ d2m::GenericOp::getOperandShardShapes(bool convertTileToScalar) {
       auto tensorType = mlir::cast<RankedTensorType>(shapedType);
       layout = mlir::cast<mlir::tt::ttcore::DeviceLayoutInterface>(
           tensorType.getEncoding());
+
+      assert(layout && "Expected DeviceLayoutInterface.");
       elementType = tensorType.getElementType();
     }
 
@@ -1556,6 +1981,11 @@ d2m::GenericOp::getOperandShardShapes(bool convertTileToScalar) {
   }
 
   return shardShapes;
+}
+
+mlir::SmallVector<int64_t> d2m::GenericOp::getPhysicalGridShape() {
+  TT_assert(getOutputs().size() == 1u);
+  return d2m::utils::getPhysicalGridShape(getOutputs().front());
 }
 
 mlir::SmallVector<int64_t> d2m::GenericOp::getLoopBounds() {
@@ -1590,6 +2020,35 @@ d2m::GenericOp::getNonParticipatingLoopDims(int64_t operandIndex) {
     nonParticipatingDims.reset(dim);
   });
   return llvm::SmallVector<int64_t>(nonParticipatingDims.set_bits());
+}
+
+std::optional<SmallVector<int64_t>> d2m::GenericOp::computeGridDimConstraints(
+    std::function<bool(ttcore::MetalLayoutAttr, bool)> operandFilterPredicate) {
+  auto indexingMaps = getIndexingMapsValue();
+  auto shapes = getOperandGridShapes();
+
+  // Filter shape/map pairs that form constraints based on the operand filter
+  // predicate.
+  SmallVector<SmallVector<int64_t>> filteredShapes;
+  SmallVector<AffineMap> filteredIndexingMaps;
+  for (auto [operandIdx, operand] : llvm::enumerate(getOperands())) {
+    auto metalTensor = mlir::cast<mlir::RankedTensorType>(operand.getType());
+    auto baseMetalLayout =
+        mlir::cast<ttcore::MetalLayoutAttr>(metalTensor.getEncoding());
+    bool isOutputOperand = operandIdx >= getOutputs().getBeginOperandIndex();
+
+    if (operandFilterPredicate(baseMetalLayout, isOutputOperand)) {
+      filteredShapes.push_back(shapes[operandIdx]);
+      filteredIndexingMaps.push_back(indexingMaps[operandIdx]);
+    }
+  }
+
+  if (filteredIndexingMaps.empty()) {
+    return SmallVector<int64_t>(indexingMaps.front().getNumDims(), 0);
+  }
+
+  return d2m::utils::computeDimConstraints(filteredIndexingMaps,
+                                           filteredShapes);
 }
 
 void d2m::GenericOp::getAsmBlockArgumentNames(
@@ -1659,7 +2118,7 @@ mlir::LogicalResult d2m::GenericOp::bufferize(
   auto bufferGeneric = rewriter.create<d2m::GenericOp>(
       getLoc(), ValueRange(), bufferInputs, bufferOutputs, getGrid(),
       getBlockFactors(), getIndexingMaps(), getIteratorTypes(), getThreads(),
-      getNumRegions());
+      getScratchInputsAttr(), getNumRegions());
   for (mlir::Region &region : bufferGeneric.getRegions()) {
     region.takeBody(getRegion(region.getRegionNumber()));
   }
@@ -1694,10 +2153,15 @@ mlir::LogicalResult d2m::GenericOp::bufferize(
 }
 
 mlir::FailureOr<mlir::bufferization::BufferLikeType>
-d2m::GenericOp::getBufferType(mlir::Value value,
-                              const mlir::bufferization::BufferizationOptions &,
-                              const mlir::bufferization::BufferizationState &,
-                              ::llvm::SmallVector<mlir::Value> &) {
+d2m::GenericOp::getBufferType(
+    mlir::Value value, const mlir::bufferization::BufferizationOptions &options,
+    const mlir::bufferization::BufferizationState &,
+    ::llvm::SmallVector<mlir::Value> &) {
+  // Handle CB types - delegate to CBType::getBufferType.
+  if (auto cbType = mlir::dyn_cast<d2m::CBType>(value.getType())) {
+    return cbType.getBufferType(options, [&]() { return this->emitError(); });
+  }
+
   auto tensorType = mlir::cast<RankedTensorType>(value.getType());
   if (mlir::isa<mlir::BlockArgument>(value)) {
     assert(!tensorType.getEncoding());
@@ -1737,7 +2201,22 @@ bool d2m::GenericOp::hasReduction() {
 
 bool d2m::GenericOp::hasMultiUseInputOperand() {
   for (OpOperand *input : getDpsInputOperands()) {
-    if (llvm::range_size(input->get().getUsers()) > 1) {
+    // Count users that are outside this generic operation
+    unsigned numExternalUsers = 0;
+    for (auto *user : input->get().getUsers()) {
+      // Skip if the user is this operation itself
+      if (user == this->getOperation()) {
+        continue;
+      }
+      // Skip users that are nested inside this generic operation's regions
+      if (this->getOperation()->isProperAncestor(user)) {
+        continue;
+      }
+      // This is an external user
+      numExternalUsers++;
+    }
+
+    if (numExternalUsers > 1) {
       return true;
     }
   }
@@ -1766,6 +2245,140 @@ bool d2m::GenericOp::hasComputeOpsInRegion(unsigned regionIndex) {
   });
 
   return hasCompute;
+}
+
+bool d2m::GenericOp::isNontriviallyEltwiseFused() {
+  // if all parallel --> no reductions --> eltwise only
+  if (!this->isAllParallel()) {
+    return false;
+  }
+
+  // doesn't contain skippable eltwise ops (i.e. went through eltwise fusion)
+  if (this->hasSkipOpEltwiseFusionTrait()) {
+    return false;
+  }
+
+  // op is ternary or higher degree
+  if (!(this->getNumOperands() > 3)) {
+    return false;
+  }
+
+  return true;
+}
+
+Value d2m::GenericOp::findAssocOperand(memref::AllocOp allocOp) {
+  // First check that the memref.alloc is within a generic op
+  GenericOp genericOp = allocOp->getParentOfType<GenericOp>();
+  if (!genericOp) {
+    return Value();
+  }
+
+  // The alloc result should be used directly by a remote_load or remote_store
+  // op as its localBuffer parameter. The associated operand is the memref
+  // parameter of that remote_load/remote_store op.
+  Value allocResult = allocOp.getResult();
+  for (Operation *userOp : allocResult.getUsers()) {
+    if (auto loadOp = mlir::dyn_cast<RemoteLoadOp>(userOp)) {
+      Value localBuffer = loadOp.getLocalBuffer();
+      if (localBuffer && localBuffer == allocResult) {
+        return loadOp.getMemref();
+      }
+    }
+    if (auto storeOp = mlir::dyn_cast<RemoteStoreOp>(userOp)) {
+      Value localBuffer = storeOp.getLocalBuffer();
+      if (localBuffer && localBuffer == allocResult) {
+        return storeOp.getMemref();
+      }
+    }
+  }
+
+  return Value();
+}
+
+Value d2m::GenericOp::findAssocOperand(mlir::tensor::EmptyOp emptyOp) {
+  // First check that the tensor.empty is within a generic op
+  GenericOp genericOp = emptyOp->getParentOfType<GenericOp>();
+  if (!genericOp) {
+    return Value();
+  }
+
+  // Assert that the parent GenericOp has a single output
+  int64_t numOutputs = static_cast<int64_t>(genericOp.getOutputs().size());
+  TT_assertv(numOutputs == 1,
+             "tensor.empty within generic op with multiple outputs - "
+             "cannot determine associated operand");
+
+  // By default, assume the associated operand is the sole output operand
+  Value associatedOperand = genericOp.getOutputs()[0];
+
+  // If one of the uses is a RemoteLoadOp or RemoteStoreOp, the associated
+  // operand is the memref of that load/store op
+  Value emptyResult = emptyOp.getResult();
+  for (Operation *userOp : emptyResult.getUsers()) {
+    if (auto loadOp = mlir::dyn_cast<RemoteLoadOp>(userOp)) {
+      Value localBuffer = loadOp.getLocalBuffer();
+      if (localBuffer && localBuffer == emptyResult) {
+        associatedOperand = loadOp.getMemref();
+        break;
+      }
+    }
+    if (auto storeOp = mlir::dyn_cast<RemoteStoreOp>(userOp)) {
+      associatedOperand = storeOp.getMemref();
+      break;
+    }
+  }
+
+  return associatedOperand;
+}
+
+Value d2m::GenericOp::findAssocCBByOperandIndex(Operation *op,
+                                                unsigned operandIndex) {
+  GenericOp generic = op->getParentOfType<GenericOp>();
+  if (!generic) {
+    return Value();
+  }
+
+  // Find the generic op's thread region that contains this operation
+  Region *genericRegion = nullptr;
+  if (generic.getNumRegions() == 1) {
+    genericRegion = &generic.getRegion(0);
+  } else {
+    genericRegion = ttmlir::utils::getRegionWithParentOfType<GenericOp>(op);
+  }
+
+  if (!genericRegion || genericRegion->empty()) {
+    return Value();
+  }
+
+  Block *threadBlock = &genericRegion->front();
+
+  if (threadBlock->getNumArguments() > operandIndex) {
+    return threadBlock->getArgument(operandIndex);
+  }
+
+  return Value();
+}
+
+Value d2m::GenericOp::findAssocCBByOperand(Operation *op, Value operand) {
+  GenericOp generic = op->getParentOfType<GenericOp>();
+  if (!generic) {
+    return Value();
+  }
+
+  // Find which operand index this corresponds to
+  unsigned operandIndex = UINT_MAX;
+  for (unsigned i = 0; i < generic->getNumOperands(); ++i) {
+    if (generic->getOperand(i) == operand) {
+      operandIndex = i;
+      break;
+    }
+  }
+
+  if (operandIndex == UINT_MAX) {
+    return Value();
+  }
+
+  return findAssocCBByOperandIndex(op, operandIndex);
 }
 
 } // namespace mlir::tt::d2m

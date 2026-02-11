@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttmlir/AffineMapUtils.h"
 #include "ttmlir/Asserts.h"
 #include "ttmlir/Conversion/TTKernelToEmitC/TTKernelToEmitC.h"
 #include "ttmlir/Dialect/D2M/Utils/Utils.h"
@@ -10,12 +11,14 @@
 #include "ttmlir/Dialect/TTCore/IR/Utils.h"
 #include "ttmlir/Dialect/TTKernel/IR/TTKernelOpsTypes.h"
 #include "ttmlir/Dialect/TTMetal/IR/TTMetalOpsTypes.h"
+#include "ttmlir/FunctionTypes.h"
 #include "ttmlir/Target/Common/types_generated.h"
 #include "ttmlir/Target/LLVM/LLVMToDynamicLib.h"
 #include "ttmlir/Target/TTKernel/TTKernelToCpp.h"
 #include "ttmlir/Target/TTMetal/Target.h"
 #include "ttmlir/Target/TTMetal/binary_generated.h"
 #include "ttmlir/Target/TTMetal/command_generated.h"
+#include "ttmlir/Target/TTMetal/program_generated.h"
 #include "ttmlir/Target/TTMetal/types_generated.h"
 #include "ttmlir/Target/Utils/FlatbufferObjectCache.h"
 #include "ttmlir/Target/Utils/MLIRToFlatbuffer.h"
@@ -131,21 +134,22 @@ static target::metal::EthType toFlatbuffer(ttmetal::EthType ethType) {
   assert(false && "Unsupported EthType");
 }
 
-static target::metal::NocIndex toFlatbuffer(ttmetal::NocIndex nocIndex) {
-  switch (nocIndex) {
-  case ttmetal::NocIndex::Noc0:
-    return target::metal::NocIndex::Noc0;
-  case ttmetal::NocIndex::Noc1:
-    return target::metal::NocIndex::Noc1;
-  }
-  assert(false && "Unsupported NocIndex");
-}
-
 static target::Dim2dRange toFlatbuffer(CoreRangeAttr coreRange) {
   const auto offset = coreRange.getOffset();
   const auto size = coreRange.getSize();
   return target::Dim2dRange(target::Dim2d(offset[0], offset[1]),
                             target::Dim2d(size[0], size[1]));
+}
+
+static ::tt::target::RoutingMode
+toFlatbuffer(ttmetal::RoutingMode routingMode) {
+  switch (routingMode) {
+  case ttmetal::RoutingMode::BidirLineMesh:
+    return ::tt::target::RoutingMode::BidirLineMesh;
+  case ttmetal::RoutingMode::UnidirRingTorus:
+    return ::tt::target::RoutingMode::UnidirRingTorus;
+  }
+  assert(false && "Unsupported RoutingMode");
 }
 
 static std::array<int32_t, 2> calculateCoreRangeSetShapeExtents(
@@ -254,16 +258,24 @@ createShardedBufferConfigForDRAMMemref(FlatbufferObjectCache &cache,
 }
 
 // Returns a physical grid corresponding to the physical extent of the virtual
-// grid. Used to create fake grid shapes that will allow allocation of virtual
-// grid memrefs. For now, this always allocates the full squared-off worker
-// grid.
+// grid by sampling all points in the memref and finding the bounds of where
+// the virtualization map places them.
 static SmallVector<int64_t>
 getPhysicalGridShapeForVirtualGrid(ttcore::ShardLayoutAttr shardLayout,
                                    ttcore::DeviceAttr device,
-                                   ArrayRef<int64_t> memrefGridShape) {
-  auto squareTargetGrid =
-      d2m::utils::getSquareTargetGrid(device.getWorkerGrid().getShape());
-  return squareTargetGrid;
+                                   MemRefType memref) {
+  auto virtMap = shardLayout.getCoreVirtualizationMap();
+  if (virtMap.isEmpty()) {
+    // No virtualization, just return the original grid shape
+    return llvm::to_vector(shardLayout.getGridShape(memref));
+  }
+
+  // Use applyMapToGrid to compute physical shape by sampling all memref points.
+  // The virtMap may return more than 2 dimensions (grid + shard coords), but
+  // we only need the first 2 (physical grid dimensions).
+  auto fullPhysicalShape =
+      ttmlir::utils::applyMapToGrid(memref.getShape(), virtMap);
+  return {fullPhysicalShape[0], fullPhysicalShape[1]};
 }
 
 static flatbuffers::Offset<target::metal::ShardedBufferConfig>
@@ -287,8 +299,8 @@ createShardedBufferConfigForL1Memref(FlatbufferObjectCache &cache,
       llvm::to_vector(shardLayout.getGridShape(memref));
 
   if (!shardLayout.getCoreVirtualizationMap().isEmpty()) {
-    memrefGridShape = getPhysicalGridShapeForVirtualGrid(shardLayout, device,
-                                                         memrefGridShape);
+    memrefGridShape =
+        getPhysicalGridShapeForVirtualGrid(shardLayout, device, memref);
   }
 
   auto memrefShardShape = shardLayout.getShardShape(memref);
@@ -422,15 +434,26 @@ memrefTypeToCircularBufferConfigFlatbuffer(FlatbufferObjectCache &cache,
       llvm::to_vector(shardLayout.getGridShape(memref));
 
   if (!shardLayout.getCoreVirtualizationMap().isEmpty()) {
-    memrefGridShape = getPhysicalGridShapeForVirtualGrid(shardLayout, device,
-                                                         memrefGridShape);
+    memrefGridShape =
+        getPhysicalGridShapeForVirtualGrid(shardLayout, device, memref);
   }
 
   auto extendedMapping = extendMappingForHigherDimGrid(
       device.getWorkerGrid().getMapping(), memrefGridShape.size());
 
+  // We default to the worker grid shape since memrefGridShape may be larger
+  // than the available grid due to block factors. Directly using the
+  // memrefGridShape will lead to crashes when initializing CBs, therefore we
+  // spoof the shape here.
+  SmallVector<int64_t> workerGridShape =
+      llvm::to_vector(device.getWorkerGrid().getShape());
+  if (workerGridShape.size() < memrefGridShape.size()) {
+    workerGridShape.insert(workerGridShape.begin(),
+                           memrefGridShape.size() - workerGridShape.size(), 1);
+  }
+
   std::vector<target::Dim2dRange> coreRangeSet =
-      toFlatbuffer(cache, memrefGridShape, extendedMapping);
+      toFlatbuffer(cache, workerGridShape, extendedMapping);
 
   uint64_t pageSize = device.getMemrefCBPageSizeBytes(memref);
   uint64_t shardSize =
@@ -613,7 +636,7 @@ static flatbuffers::Offset<target::metal::NocConfig>
 nocConfigToFlatbuffer(FlatbufferObjectCache &cache,
                       NocConfigAttr nocConfigAttr) {
   return target::metal::CreateNocConfig(
-      *cache.fbb, toFlatbuffer(nocConfigAttr.getNocIndex()));
+      *cache.fbb, toFlatbuffer(cache, nocConfigAttr.getNocIndex()));
 }
 
 static flatbuffers::Offset<target::metal::ComputeConfig>
@@ -633,7 +656,19 @@ ethernetConfigToFlatbuffer(FlatbufferObjectCache &cache,
                            EthernetConfigAttr ethernetConfigAttr) {
   return target::metal::CreateEthernetConfig(
       *cache.fbb, toFlatbuffer(ethernetConfigAttr.getEthType()),
-      toFlatbuffer(ethernetConfigAttr.getNocIndex()));
+      toFlatbuffer(cache, ethernetConfigAttr.getNocIndex()));
+}
+
+static flatbuffers::Offset<target::FabricConnectionConfig>
+fabricConnectionConfigToFlatbuffer(
+    FlatbufferObjectCache &cache,
+    FabricConnectionConfigAttr fabricConnectionConfig) {
+  return target::CreateFabricConnectionConfig(
+      *cache.fbb, toFlatbuffer(cache, fabricConnectionConfig.getNocIndex()),
+      toFlatbuffer(cache, fabricConnectionConfig.getTopology()),
+      fabricConnectionConfig.getClusterAxis(),
+      toFlatbuffer(fabricConnectionConfig.getRoutingMode()),
+      fabricConnectionConfig.getNumLinks());
 }
 
 static flatbuffers::Offset<target::metal::KernelConfig>
@@ -829,10 +864,19 @@ std::shared_ptr<void> translateTTMetalToFlatbuffer(
               cache, mlir::cast<KernelConfigInterface>(kernelConfig),
               symbolTable));
         }
+
+        flatbuffers::Offset<target::FabricConnectionConfig>
+            fabricConnectionConfig;
+        if (enqueueProgramOp.getFabricConnectionConfigAttr()) {
+          fabricConnectionConfig = fabricConnectionConfigToFlatbuffer(
+              cache, enqueueProgramOp.getFabricConnectionConfigAttr());
+        }
+
         cqBuilder.appendCommand(
             target::metal::CreateEnqueueProgramCommandDirect(
                 fbb, &buffers, &cbs,
-                target::metal::CreateProgramDescDirect(fbb, &kernelConfigs)),
+                target::metal::CreateProgramDescDirect(fbb, &kernelConfigs),
+                fabricConnectionConfig),
             op);
       } else if (auto createBufferOp =
                      dyn_cast_if_present<tt::ttmetal::CreateBufferOp>(op);
@@ -883,12 +927,16 @@ std::shared_ptr<void> translateTTMetalToFlatbuffer(
         for (auto input : cpuOp.getOperands()) {
           ins.push_back(cache.at<target::metal::BufferRef>(input));
         }
+        std::vector<flatbuffers::Offset<target::metal::BufferRef>> outs;
+        outs.reserve(cpuOp.getResults().size());
+        for (auto result : cpuOp.getResults()) {
+          outs.push_back(cache.getOrCreate(result, bufferValueToFlatbuffer,
+                                           systemDesc, 0));
+        }
         llvm::SmallString<24> funcName =
             utils::convertDylibFuncName(cpuOp.getCallee());
-        auto out = cache.getOrCreate(cpuOp.getResults()[0],
-                                     bufferValueToFlatbuffer, systemDesc, 0);
         cqBuilder.appendCommand(target::metal::CreateCpuCommandDirect(
-                                    fbb, &ins, out, funcName.c_str(), 0),
+                                    fbb, &ins, &outs, funcName.c_str(), 0),
                                 op);
       } else if (auto returnOp = dyn_cast_if_present<func::ReturnOp>(op);
                  returnOp) {
@@ -1032,6 +1080,16 @@ LogicalResult translateTTMetalToFlatbuffer(
                              std::unordered_map<std::uint32_t, GoldenTensor>>
         &goldenMap,
     const std::vector<std::pair<std::string, std::string>> &moduleCache) {
+  ModuleOp rootModule = dyn_cast<ModuleOp>(op);
+  if (!rootModule) {
+    return op->emitError("expected ModuleOp as top level operation");
+  }
+
+  // Verify that all functions have function type attributes.
+  if (failed(ttmlir::utils::verifyFunctionTypes(rootModule))) {
+    return failure();
+  }
+
   std::shared_ptr<void> data =
       translateTTMetalToFlatbuffer(op, goldenMap, moduleCache);
   std::size_t size = flatbuffers::GetSizePrefixedBufferLength(

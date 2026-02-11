@@ -31,12 +31,15 @@ inline std::string opToString(mlir::Operation *op) {
 
 // Log components for different components
 enum class LogComponent {
+  RecoverStructure,
   Optimizer,
   DFShardingPolicy,
   OpValidation,
+  RMPropagation,
   Allocator,
   Test,
-  General
+  General,
+  D2MFusion
 };
 
 // Log levels in order of verbosity
@@ -49,18 +52,24 @@ enum class LogLevel {
 // Define LLVM log component type strings
 inline constexpr const char *getLogComponentStr(LogComponent type) {
   switch (type) {
+  case LogComponent::RecoverStructure:
+    return "recover-structure";
   case LogComponent::Optimizer:
     return "optimizer";
   case LogComponent::DFShardingPolicy:
     return "df-sharding-policy";
   case LogComponent::OpValidation:
     return "op-validation";
+  case LogComponent::RMPropagation:
+    return "rm-propagation";
   case LogComponent::Allocator:
     return "allocator";
   case LogComponent::Test:
     return "test";
   case LogComponent::General:
     return "general";
+  case LogComponent::D2MFusion:
+    return "d2m-fusion";
   }
   return "unknown";
 }

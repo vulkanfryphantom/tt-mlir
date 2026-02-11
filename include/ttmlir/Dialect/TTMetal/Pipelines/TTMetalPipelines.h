@@ -162,13 +162,46 @@ struct TTIRToTTMetalPipelineOptions
       llvm::cl::desc("Target data format for global conversion: "
                      "f32, bf16, or bfp_bf8. Disabled by default."),
       llvm::cl::init("")};
+
+  // Option to enable/disable operation scheduling optimization.
+  Option<bool> enableOpScheduler{
+      *this, "enable-op-scheduler",
+      llvm::cl::desc("Enable operation scheduling optimization"),
+      llvm::cl::init(true)};
+
+  // Option to enable/disable automatic multicast inference for reduction
+  // operations.
+  Option<bool> enableMulticastInference{
+      *this, "enable-multicast-inference",
+      llvm::cl::desc("Enable automatic multicast inference for reduction "
+                     "operations"),
+      llvm::cl::init(true)};
+
+  // Option to enable debug mode for coalescing inference in DMA lowering.
+  // When enabled, runs both analytical and sampling-based coalescing checks
+  // and prints debug output comparing them.
+  Option<bool> debugD2mCoalescingInference{
+      *this, "debug-d2m-coalescing-inference",
+      llvm::cl::desc("Enable debug mode for coalescing inference. Runs both "
+                     "analytical and sampling-based coalescing checks and "
+                     "prints debug output comparing them."),
+      llvm::cl::init(false)};
 };
 
 void createTTIRBufferizationPipeline(
     OpPassManager &pm, const TTIRToTTMetalPipelineOptions &options);
 
+void createTTIRToTTMetalFrontendPipeline(
+    OpPassManager &pm, const TTIRToTTMetalPipelineOptions &options);
+
+void createTTIRToTTMetalMiddleendPipeline(
+    OpPassManager &pm, const TTIRToTTMetalPipelineOptions &options);
+
 void createTTIRToTTMetalBackendPipeline(
     OpPassManager &pm, const TTIRToTTMetalPipelineOptions &options);
+
+void createTTIRToTTMetalPipeline(OpPassManager &pm,
+                                 const TTIRToTTMetalPipelineOptions &options);
 
 void createTTIRToTTMetalPipelineDebug(
     OpPassManager &pm, const TTIRToTTMetalPipelineOptions &options);

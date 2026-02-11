@@ -85,11 +85,11 @@ class Perf:
             help="test file to save results to",
         )
         Perf.register_arg(
-            name="--disable-golden",
+            name="--enable-golden",
             type=bool,
             default=False,
             choices=[True, False],
-            help="disable golden comparison for intermediate and output tensors",
+            help="enable golden comparison for intermediate and output tensors",
         )
         Perf.register_arg(
             name="--memory",
@@ -115,7 +115,7 @@ class Perf:
         Perf.register_arg(
             name="--enable-program-cache",
             type=bool,
-            default=False,
+            default=True,
             choices=[True, False],
             help="enable program cache in ttnn runtime",
         )
@@ -167,6 +167,20 @@ class Perf:
             default="",
             choices=None,
             help="comma-separated list of operation types to filter out from perf results (e.g., 'const_eval,input_layout_conversion')",
+        )
+        Perf.register_arg(
+            name="--dump-kernels",
+            type=bool,
+            default=False,
+            choices=[True, False],
+            help="dump the kernels to disk (/tmp) as they are being executed",
+        )
+        Perf.register_arg(
+            name="--load-kernels",
+            type=bool,
+            default=False,
+            choices=[True, False],
+            help="pickup the kernels from disk (/tmp) instead of the flatbuffer, must have previously run with --dump-kernels",
         )
 
     def __init__(self, args={}, logger=None, artifacts=None):
@@ -394,6 +408,7 @@ class Perf:
                         env_vars["TT_METAL_DEVICE_PROFILER"] = "1"
                         env_vars["TTNN_OP_PROFILER"] = "1"
                         env_vars["TT_METAL_DEVICE_PROFILER_DISPATCH"] = "0"
+                        env_vars["TT_METAL_PROFILER_CPP_POST_PROCESS"] = "1"
 
                     tracy_capture_tool_command = f"{self.tracy_capture_tool_path} -o {tracy_file_path} -f -p {port}"
                     self.tracy_capture_tool_process = subprocess.Popen(
@@ -408,8 +423,8 @@ class Perf:
                     if self["--disable-eth-dispatch"]:
                         command_options += " --disable-eth-dispatch "
 
-                    if self["--disable-golden"]:
-                        command_options += " --disable-golden "
+                    if self["--enable-golden"]:
+                        command_options += " --enable-golden "
 
                     if self["--enable-program-cache"]:
                         command_options += " --enable-program-cache "
@@ -435,6 +450,12 @@ class Perf:
 
                     if self["--disable-ttrt-callbacks"]:
                         command_options += " --disable-ttrt-callbacks "
+
+                    if self["--dump-kernels"]:
+                        command_options += " --dump-kernels "
+
+                    if self["--load-kernels"]:
+                        command_options += " --load-kernels "
 
                     ttrt_executable_path = shutil.which("ttrt")
                     test_command = (
@@ -939,6 +960,20 @@ class Perf:
                 self.logging.info(f"PASS: test case={bin.file_path}")
             else:
                 self.logging.error(f"ERROR: test case={bin.file_path}")
+
+        if len(self.results.get_results()) == 0:
+            test_result = {
+                "file_path": self["binary"],
+                "result": "error",
+                "exception": f"no binaries found or executed at path: {self['binary']}",
+                "log_file": self.logger.file_name,
+                "artifacts": self.artifacts.artifacts_folder_path,
+                "program_index": self["--program-index"],
+            }
+            self.logging.error(
+                f"ERROR: no binaries found or executed at path: {self['binary']}"
+            )
+            self.results.add_result(test_result)
 
         self.results.save_results(self["--result-file"])
 

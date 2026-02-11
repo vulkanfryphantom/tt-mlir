@@ -4,10 +4,10 @@
 import pytest
 import torch
 from typing import List, Optional
-from conftest import x86_only
-from builder.base.builder import Operand, Shape
+from conftest import x86_only, get_request_kwargs
+from builder.base.builder_utils import Operand, Shape
 from builder.ttir.ttir_builder import TTIRBuilder
-from builder.base.builder_utils import compile_and_execute_ttir
+from builder.base.builder_apis import compile_and_execute_ttir
 from test_utils import (
     shapes_list_str,
     shape_str,
@@ -30,25 +30,21 @@ pytestmark = pytest.mark.frontend("ttir")
 @pytest.mark.parametrize("dim", [0])
 @pytest.mark.parametrize("target", ["ttnn", "emitpy"])
 def test_concat(shapes: List[Shape], dim: int, target: str, request, device):
-    def concat_wrapper(
-        in0: Operand,
-        in1: Operand,
-        in2: Operand,
-        builder: TTIRBuilder,
-        unit_attrs: Optional[List[str]] = None,
-    ):
-        return builder.concat([in0, in1, in2], dim, unit_attrs)
-
-    # Set the name for better test identification.
-    concat_wrapper.__name__ = "concat"
+    def module(builder: TTIRBuilder):
+        @builder.func(shapes, [torch.float32, torch.float32, torch.float32])
+        def concat_wrapper(
+            in0: Operand,
+            in1: Operand,
+            in2: Operand,
+            builder: TTIRBuilder,
+            unit_attrs: Optional[List[str]] = None,
+        ):
+            return builder.concat([in0, in1, in2], dim, unit_attrs)
 
     compile_and_execute_ttir(
-        concat_wrapper,
-        shapes,
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
     )
 
@@ -75,26 +71,25 @@ def test_cpu_hoistable_concat_op(
     target: str,
     device,
 ):
-    def hoisted_concat_wrapper(
-        in0: Operand,
-        in1: Operand,
-        in2: Operand,
-        builder: TTIRBuilder,
-        unit_attrs: Optional[List[str]] = None,
-    ):
-        return builder.concat([in0, in1, in2], dim, unit_attrs=["ttir.should_hoist"])
-
-    hoisted_concat_wrapper.__name__ = "hoisted_concat"
+    def module(builder: TTIRBuilder):
+        @builder.func(shapes, [torch.float32, torch.float32, torch.float32])
+        def hoisted_concat_wrapper(
+            in0: Operand,
+            in1: Operand,
+            in2: Operand,
+            builder: TTIRBuilder,
+            unit_attrs: Optional[List[str]] = None,
+        ):
+            return builder.concat(
+                [in0, in1, in2], dim, unit_attrs=["ttir.should_hoist"]
+            )
 
     """Test unary ops that support CPU hoisting"""
     compile_and_execute_ttir(
-        hoisted_concat_wrapper,
-        inputs_shapes=shapes,
+        module,
         test_base=f"{request.node.name}",
         target=target,
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
     )
 
 
@@ -106,23 +101,53 @@ def test_cpu_hoistable_concat_op(
 def test_pad(
     shape: Shape, padding: List[int], value: int, target: str, request, device
 ):
-    def pad_wrapper(
-        in0: Operand,
-        builder: TTIRBuilder,
-        unit_attrs: Optional[List[str]] = None,
-    ):
-        return builder.pad(in0, padding=padding, value=value)
-
-    pad_wrapper.__name__ = "pad"
+    def module(builder: TTIRBuilder):
+        @builder.func([shape], [torch.float32])
+        def pad_wrapper(
+            in0: Operand,
+            builder: TTIRBuilder,
+            unit_attrs: Optional[List[str]] = None,
+        ):
+            return builder.pad(in0, padding=padding, value=value)
 
     compile_and_execute_ttir(
-        pad_wrapper,
-        inputs_shapes=[shape],
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
+    )
+
+
+@x86_only
+@pytest.mark.parametrize("shape", [(1, 1, 5, 5)], ids=shape_str)
+@pytest.mark.parametrize("padding", [[0, 1, 2, 3, 4, 5, 6, 7]])
+@pytest.mark.parametrize("value", [0])
+@pytest.mark.parametrize("target", ["ttnn", "ttmetal"])
+def test_cpu_hoistable_pad_op(
+    shape: Shape,
+    padding: List[int],
+    value: int,
+    request,
+    target: str,
+    device,
+):
+    def module(builder: TTIRBuilder):
+        @builder.func([shape], [torch.float32])
+        def hoisted_pad_wrapper(
+            in0: Operand,
+            builder: TTIRBuilder,
+            unit_attrs: Optional[List[str]] = None,
+        ):
+            return builder.pad(
+                in0, padding=padding, value=value, unit_attrs=["ttir.should_hoist"]
+            )
+
+    """Test unary ops that support CPU hoisting"""
+    compile_and_execute_ttir(
+        module,
+        test_base=f"{request.node.name}",
+        target=target,
+        device=device,
     )
 
 
@@ -133,25 +158,22 @@ def test_pad(
 def test_permute(
     shapes: List[Shape], permutation: List[int], target: str, request, device
 ):
-    def permute_wrapper(
-        in0: Operand,
-        builder: TTIRBuilder,
-        unit_attrs: Optional[List[str]] = None,
-    ):
-        return builder.permute(
-            in0,
-            permutation=permutation,
-        )
-
-    permute_wrapper.__name__ = "permute"
+    def module(builder: TTIRBuilder):
+        @builder.func(shapes, [torch.float32])
+        def permute_wrapper(
+            in0: Operand,
+            builder: TTIRBuilder,
+            unit_attrs: Optional[List[str]] = None,
+        ):
+            return builder.permute(
+                in0,
+                permutation=permutation,
+            )
 
     compile_and_execute_ttir(
-        permute_wrapper,
-        shapes,
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
     )
 
@@ -159,12 +181,7 @@ def test_permute(
 # RepeatInterleave tests
 @pytest.mark.parametrize(
     "shapes",
-    [
-        [
-            (1, 8, 1, 12, 64),
-            (1, 8, 1, 12, 64),
-        ]
-    ],
+    [[(1, 8, 1, 12, 64)]],
     ids=shapes_list_str,
 )
 @pytest.mark.parametrize("dim", [0])
@@ -173,25 +190,21 @@ def test_permute(
 def test_repeat_interleave(
     shapes: List[Shape], repeats: int, dim: int, target: str, request, device
 ):
-    def repeat_interleave_wrapper(
-        in0: Operand,
-        in1: Operand,
-        builder: TTIRBuilder,
-        unit_attrs: Optional[List[str]] = None,
-    ):
-        return builder.repeat_interleave(
-            in0, in1, repeats=repeats, dim=dim, unit_attrs=unit_attrs
-        )
-
-    repeat_interleave_wrapper.__name__ = "repeat_interleave"
+    def module(builder: TTIRBuilder):
+        @builder.func(shapes, [torch.float32])
+        def repeat_interleave_wrapper(
+            in0: Operand,
+            builder: TTIRBuilder,
+            unit_attrs: Optional[List[str]] = None,
+        ):
+            return builder.repeat_interleave(
+                in0, repeats=repeats, dim=dim, unit_attrs=unit_attrs
+            )
 
     compile_and_execute_ttir(
-        repeat_interleave_wrapper,
-        shapes,
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
     )
 
@@ -202,21 +215,17 @@ def test_repeat_interleave(
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int32], ids=["f32", "i32"])
 @pytest.mark.parametrize("target", ["ttnn", "emitpy"])
 def test_repeat(shape: Shape, dims: List[int], dtype, target: str, request, device):
-    def repeat_wrapper(
-        in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
-    ):
-        return builder.repeat(in0, dims=dims, unit_attrs=unit_attrs)
-
-    repeat_wrapper.__name__ = "repeat"
+    def module(builder: TTIRBuilder):
+        @builder.func([shape], [dtype])
+        def repeat_wrapper(
+            in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
+        ):
+            return builder.repeat(in0, repeat_dimensions=dims, unit_attrs=unit_attrs)
 
     compile_and_execute_ttir(
-        repeat_wrapper,
-        [shape],
-        [dtype],
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
     )
 
@@ -248,19 +257,24 @@ def test_repeat(shape: Shape, dims: List[int], dtype, target: str, request, devi
 def test_reshape(shapes, dtype: torch.dtype, target: str, request, device):
     input_shape, output_shape = shapes
 
-    def reshape_wrapper(in0: Operand, builder: TTIRBuilder):
-        return builder.reshape(in0, output_shape)
+    # Large tensor reshape with int types fails due to tt-metal untilize issue
+    # for tensors wider than MAX_PACK_UNTILIZE_WIDTH (8 tiles).
+    # See: https://github.com/tenstorrent/tt-metal/issues/34072
+    if dtype in [torch.int32, torch.int64]:
+        pytest.xfail(
+            "Large tensor reshape with int types fails due to tt-metal untilize issue. "
+            "See: https://github.com/tenstorrent/tt-metal/issues/34072"
+        )
 
-    reshape_wrapper.__name__ = "reshape"
+    def module(builder: TTIRBuilder):
+        @builder.func([input_shape], [dtype])
+        def reshape_wrapper(in0: Operand, builder: TTIRBuilder):
+            return builder.reshape(in0, output_shape)
 
     compile_and_execute_ttir(
-        reshape_wrapper,
-        [input_shape],
-        [dtype],
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
     )
 
@@ -269,20 +283,17 @@ def test_reshape(shapes, dtype: torch.dtype, target: str, request, device):
 @pytest.mark.parametrize("dim", [0])
 @pytest.mark.parametrize("target", ["ttnn", "emitpy"])
 def test_squeeze(shape: Shape, dim: int, target: str, request, device):
-    def squeeze_wrapper(
-        in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
-    ):
-        return builder.squeeze(in0, dim, unit_attrs=unit_attrs)
-
-    squeeze_wrapper.__name__ = "squeeze"
+    def module(builder: TTIRBuilder):
+        @builder.func([shape], [torch.float32])
+        def squeeze_wrapper(
+            in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
+        ):
+            return builder.squeeze(in0, dim, unit_attrs=unit_attrs)
 
     compile_and_execute_ttir(
-        squeeze_wrapper,
-        [shape],
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
     )
 
@@ -291,20 +302,17 @@ def test_squeeze(shape: Shape, dim: int, target: str, request, device):
 @pytest.mark.parametrize("dim", [0])
 @pytest.mark.parametrize("target", ["ttnn", "emitpy"])
 def test_unsqueeze(shape: Shape, dim: int, target: str, request, device):
-    def unsqueeze_wrapper(
-        in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
-    ):
-        return builder.unsqueeze(in0, dim, unit_attrs=unit_attrs)
-
-    unsqueeze_wrapper.__name__ = "unsqueeze"
+    def module(builder: TTIRBuilder):
+        @builder.func([shape], [torch.float32])
+        def unsqueeze_wrapper(
+            in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
+        ):
+            return builder.unsqueeze(in0, dim, unit_attrs=unit_attrs)
 
     compile_and_execute_ttir(
-        unsqueeze_wrapper,
-        [shape],
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
     )
 
@@ -320,24 +328,21 @@ def test_cpu_hoistable_reshape_op(
 ):
     input_shape, output_shape = shapes
 
-    def hoisted_reshape_wrapper(
-        in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
-    ):
-        return builder.reshape(
-            in0, shape=output_shape, unit_attrs=["ttir.should_hoist"]
-        )
-
-    hoisted_reshape_wrapper.__name__ = "hoisted_reshape"
+    def module(builder: TTIRBuilder):
+        @builder.func([input_shape], [torch.float32])
+        def hoisted_reshape_wrapper(
+            in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
+        ):
+            return builder.reshape(
+                in0, shape=output_shape, unit_attrs=["ttir.should_hoist"]
+            )
 
     """Test unary ops that support CPU hoisting"""
     compile_and_execute_ttir(
-        hoisted_reshape_wrapper,
-        inputs_shapes=[input_shape],
+        module,
         test_base=f"{request.node.name}",
         target=target,
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
     )
 
 
@@ -345,13 +350,50 @@ def test_cpu_hoistable_reshape_op(
 @pytest.mark.parametrize(
     "shape,begins,ends,step",
     [
+        # Tilized: inner dims preserved
+        ((4, 32, 64), [1, 0, 0], [3, 32, 64], [1, 1, 1]),
+        ((6, 32, 64), [0, 0, 0], [4, 32, 64], [2, 1, 1]),
+        ((4, 5, 32, 64), [1, 2, 0, 0], [3, 4, 32, 64], [1, 1, 1, 1]),
+        ((8, 6, 64, 32), [2, 1, 0, 0], [6, 5, 64, 32], [1, 1, 1, 1]),
+        ((2, 4, 3, 32, 64), [0, 1, 1, 0, 0], [2, 3, 2, 32, 64], [1, 1, 1, 1, 1]),
+        # Simple 2D
         ((64, 64), [0, 0], [32, 32], None),
+        # Crop 2D
         ((64, 64), [10, 20], [50, 60], [1, 1]),
+        # Every three rows/cols
+        ((192, 64), [2, 0], [192, 64], [3, 1]),
+        ((64, 192), [0, 2], [64, 192], [1, 3]),
+        # Sample large 2D tensors
+        ((32, 131072), [0, 3], [32, 128 * 991], [2, 991]),
+        ((131072, 32), [5, 1], [128 * 997, 32], [997, 2]),
+        ((1024, 1024), [3, 2], [64 * 11, 64 * 13], [11, 13]),
+        # Simple 3D
+        ((2, 64, 32), [0, 0, 0], [1, 64, 32], None),
+        # Interleaved 3D
+        ((2, 64, 32), [0, 1, 0], [1, 64, 32], [1, 2, 1]),
+        ((2, 64, 32), [0, 1, 0], [1, 64, 32], [1, 2, 2]),
+        # Strided crop 3D
+        ((64, 64, 64), [10, 20, 28], [50, 60, 64], [2, 2, 1]),
         ((64, 64, 64), [10, 20, 30], [50, 60, 64], [2, 2, 1]),
+        ((64, 64, 64), [5, 30, 12], [11, 34, 36], [3, 1, 4]),
+        # Minus 1
+        ((3, 512, 256), [0, 1, 0], [3, 512, 255], None),
+        ((5, 65, 1025), [0, 0, 1], [5, 64, 1025], None),
+        # Simple 4D
+        ((2, 24, 32, 128), [1, 8, 3, 64], [2, 16, 7, 128], None),
+        # NCHW: 2nd half - green - down sample & make square
+        ((4, 3, 64, 96), [2, 1, 1, 0], [4, 2, 64, 96], [1, 1, 2, 3]),
+        # NHWC: odd - crop - blue & alpha
+        ((6, 64, 64, 4), [1, 15, 16, 2], [6, 47, 48, 4], [2, 1, 1, 1]),
+        # Simple 5D
+        ((2, 4, 6, 64, 64), [0, 1, 0, 0, 0], [1, 2, 1, 32, 32], None),
+        # Mixed 5D
+        ((3, 4, 5, 128, 128), [1, 0, 3, 32, 64], [3, 4, 4, 96, 128], [1, 2, 1, 1, 1]),
+        # Pick a single element
+        ((3, 20, 14, 64, 64), [1, 5, 6, 31, 32], [2, 6, 7, 32, 33], None),
     ],
-    ids=["basic_slice", "explicit_step", "3d_slice"],
 )
-@pytest.mark.parametrize("target", ["ttnn", "emitpy"])
+@pytest.mark.parametrize("target", ["ttnn", "ttmetal", "emitpy"])
 def test_slice(
     shape: Shape,
     begins: List[int],
@@ -361,27 +403,37 @@ def test_slice(
     request,
     device,
 ):
-    def slice_wrapper(
-        in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
-    ):
-        return builder.slice(in0, begins, ends, step, unit_attrs=unit_attrs)
+    def module(builder: TTIRBuilder):
+        @builder.func([shape], [torch.float32])
+        def slice_wrapper(
+            in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
+        ):
+            return builder.slice(in0, begins, ends, step, unit_attrs=unit_attrs)
 
-    slice_wrapper.__name__ = "slice"
+    # NoC alignment is at least 16B => must align to 4 floats.
+    special_dma = (begins[-1] % 4 != 0) or (step is not None and step[-1] != 1)
+    if target == "ttmetal" and special_dma:
+        request.node.add_marker(
+            pytest.mark.xfail(
+                reason="Unaligned and/or strided DMA in the last dim #6475", run=True
+            )
+        )
 
     compile_and_execute_ttir(
-        slice_wrapper,
-        [shape],
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
     )
 
 
 # Sort tests
 @pytest.mark.parametrize("shape", [(1, 64, 64)], ids=shape_str)
-@pytest.mark.parametrize("dtype", [torch.bfloat16], ids=["bf16"])
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.bfloat16, torch.float32],
+    ids=["bf16", "f32"],
+)
 @pytest.mark.parametrize("dim", [0, 1, 2])
 @pytest.mark.parametrize("descending", [True, False])
 @pytest.mark.parametrize("stable", [True, False])
@@ -401,34 +453,25 @@ def test_sort(
             "Sorting along batch dimension is not supported: https://github.com/tenstorrent/tt-metal/issues/31187"
         )
 
-    def sort_wrapper(
-        in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
-    ):
-        sort_0 = builder.sort(
-            in0, dim=dim, descending=descending, stable=stable, unit_attrs=unit_attrs
-        )
-        # Calculate golden for values and indices
-        in0_golden = builder._get_golden_tensor(in0)
+    def module(builder: TTIRBuilder):
+        @builder.func([shape], [dtype])
+        def sort_wrapper(
+            in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
+        ):
+            sort_0_values, sort_0_indices = builder.sort(
+                in0,
+                dim=dim,
+                descending=descending,
+                stable=stable,
+                unit_attrs=unit_attrs,
+            )
 
-        values, indicies = torch.sort(
-            in0_golden, dim=dim, descending=descending, stable=stable
-        )
-        builder.set_goldens_from_builder_tensor(
-            {in0: in0_golden}, {sort_0.values: values}
-        )
-
-        return sort_0.values  # Return only sorted values for testing
-
-    sort_wrapper.__name__ = "sort"
+            return sort_0_values  # Return only sorted values for testing
 
     compile_and_execute_ttir(
-        sort_wrapper,
-        [shape],
-        [dtype],
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
     )
 
@@ -440,22 +483,22 @@ def test_sort(
 def test_transpose(
     shape: Shape, transpose_dims: List[int], target: str, request, device
 ):
-    def transpose_wrapper(
-        in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
-    ):
-        return builder.transpose(
-            in0, dim0=transpose_dims[0], dim1=transpose_dims[1], unit_attrs=unit_attrs
-        )
-
-    transpose_wrapper.__name__ = "transpose"
+    def module(builder: TTIRBuilder):
+        @builder.func([shape], [torch.float32])
+        def transpose_wrapper(
+            in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
+        ):
+            return builder.transpose(
+                in0,
+                dim0=transpose_dims[0],
+                dim1=transpose_dims[1],
+                unit_attrs=unit_attrs,
+            )
 
     compile_and_execute_ttir(
-        transpose_wrapper,
-        [shape],
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
     )
 
@@ -471,27 +514,24 @@ def test_cpu_hoistable_transpose_op(
     target: str,
     device,
 ):
-    def hoisted_transpose_wrapper(
-        in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
-    ):
-        return builder.transpose(
-            in0,
-            dim0=transpose_dims[0],
-            dim1=transpose_dims[1],
-            unit_attrs=["ttir.should_hoist"],
-        )
-
-    hoisted_transpose_wrapper.__name__ = "hoisted_transpose"
+    def module(builder: TTIRBuilder):
+        @builder.func([shape], [torch.float32])
+        def hoisted_transpose_wrapper(
+            in0: Operand, builder: TTIRBuilder, unit_attrs: Optional[List[str]] = None
+        ):
+            return builder.transpose(
+                in0,
+                dim0=transpose_dims[0],
+                dim1=transpose_dims[1],
+                unit_attrs=["ttir.should_hoist"],
+            )
 
     """Test unary ops that support CPU hoisting"""
     compile_and_execute_ttir(
-        hoisted_transpose_wrapper,
-        inputs_shapes=[shape],
+        module,
         test_base=f"{request.node.name}",
         target=target,
         device=device,
-        output_root=request.config.getoption("--path"),
-        system_desc_path=request.config.getoption("--sys-desc"),
     )
 
 
@@ -517,23 +557,28 @@ def test_typecast(
     device,
 ):
     if from_type == torch.float32 and to_type == torch.int32 and target == "ttmetal":
-        pytest.xfail("ttmetal does not support int32 to float32 typecast")
+        pytest.xfail("ttmetal does not support float32 to int32 typecast")
 
-    def typecast(
-        in0: Operand,
-        builder: TTIRBuilder,
-        unit_attrs: Optional[List[str]] = None,
-    ):
-        return builder.typecast(in0, output_type=to_type, unit_attrs=unit_attrs)
+    if from_type == torch.float32 and to_type == torch.bfloat16 and target == "ttmetal":
+        pytest.xfail(
+            "f32->bf16 typecast fails due to LLK tiling issue. "
+            "See comment at: https://github.com/tenstorrent/tt-metal/issues/35302"
+        )
+
+    def module(builder: TTIRBuilder):
+        @builder.func([shape], [from_type])
+        def typecast(
+            in0: Operand,
+            builder: TTIRBuilder,
+            unit_attrs: Optional[List[str]] = None,
+        ):
+            return builder.typecast(in0, output_type=to_type, unit_attrs=unit_attrs)
 
     pipeline_options = []
     compile_and_execute_ttir(
-        typecast,
-        [shape],
-        [from_type],
-        test_base=request.node.name,
+        module,
+        **get_request_kwargs(request),
         device=device,
-        system_desc_path=request.config.getoption("--sys-desc"),
         target=target,
         pipeline_options=pipeline_options,
     )

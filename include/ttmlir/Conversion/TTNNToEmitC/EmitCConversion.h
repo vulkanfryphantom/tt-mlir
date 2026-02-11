@@ -60,6 +60,10 @@ struct BufferType;
 
 struct QueueId;
 
+struct WormholeComputeKernelConfig;
+
+enum class MathFidelity;
+
 namespace types {
 struct ShardOrientation;
 } // namespace types
@@ -237,6 +241,11 @@ struct TypeName<::ttnn::Tensor> {
 };
 
 template <>
+struct TypeName<::ttnn::WormholeComputeKernelConfig> {
+  inline static const std::string value = "::ttnn::WormholeComputeKernelConfig";
+};
+
+template <>
 struct TypeName<::ttnn::operations::unary::UnaryWithParam> {
   inline static const std::string value =
       "::ttnn::operations::unary::UnaryWithParam";
@@ -323,6 +332,11 @@ struct TypeName<::ttnn::operations::reduction::ReduceType> {
 template <>
 struct TypeName<::ttnn::QueueId> {
   inline static const std::string value = "::ttnn::QueueId";
+};
+
+template <>
+struct TypeName<::ttnn::MathFidelity> {
+  inline static const std::string value = "::MathFidelity";
 };
 
 template <>
@@ -828,6 +842,12 @@ struct EmitCTypeConverter<ttcore::ReduceType> {
     case ttcore::ReduceType::Var:
       rso << "VAR";
       return buf;
+    case ttcore::ReduceType::Prod:
+      rso << "PROD";
+      return buf;
+    case ttcore::ReduceType::Invalid:
+      rso << "INVALID";
+      return buf;
     }
 
     llvm_unreachable("Unknown ttcore::ReduceType");
@@ -856,6 +876,99 @@ struct EmitCTypeConverter<::ttnn::QueueId> {
   convert(T &&value) {
     return TypeNameV<::ttnn::QueueId> + "(" +
            std::to_string(static_cast<uint8_t>(value)) + ")";
+  }
+};
+
+// Specialization for MathFidelity
+template <>
+struct EmitCTypeConverter<::ttnn::MathFidelity> {
+  static std::string convert(ttnn::MathFidelity mathFidelity) {
+    std::string buf;
+    llvm::raw_string_ostream rso(buf);
+    rso << TypeNameV<::ttnn::MathFidelity> << "::";
+    switch (mathFidelity) {
+    case ttnn::MathFidelity::LoFi:
+      rso << "LoFi";
+      break;
+    case ttnn::MathFidelity::HiFi2:
+      rso << "HiFi2";
+      break;
+    case ttnn::MathFidelity::HiFi3:
+      rso << "HiFi3";
+      break;
+    case ttnn::MathFidelity::HiFi4:
+      rso << "HiFi4";
+      break;
+    }
+    return buf;
+  }
+};
+
+// Specialization for DeviceComputeKernelConfig (as WormholeComputeKernelConfig)
+template <>
+struct EmitCTypeConverter<::ttnn::WormholeComputeKernelConfig> {
+  static std::optional<std::string> convert(mlir::Attribute attr) {
+    auto configAttr =
+        mlir::dyn_cast_if_present<ttnn::DeviceComputeKernelConfigAttr>(attr);
+    if (!configAttr) {
+      return {};
+    }
+    return convert(configAttr);
+  }
+
+  static std::string convert(ttnn::DeviceComputeKernelConfigAttr attr) {
+    std::string buf;
+    llvm::raw_string_ostream rso(buf);
+    rso << TypeNameV<::ttnn::WormholeComputeKernelConfig> << "{";
+
+    bool first = true;
+
+    // math_fidelity
+    if (auto mathFidelity = attr.getMathFidelity()) {
+      if (!first) {
+        rso << ", ";
+      }
+      first = false;
+      rso << ".math_fidelity = "
+          << EmitCTypeConverter<::ttnn::MathFidelity>::convert(*mathFidelity);
+    }
+    // math_approx_mode
+    if (auto mathApproxMode = attr.getMathApproxMode()) {
+      if (!first) {
+        rso << ", ";
+      }
+      first = false;
+      rso << ".math_approx_mode = "
+          << (mathApproxMode.getValue() ? "true" : "false");
+    }
+    // fp32_dest_acc_en
+    if (auto fp32DestAccEn = attr.getFp32DestAccEn()) {
+      if (!first) {
+        rso << ", ";
+      }
+      first = false;
+      rso << ".fp32_dest_acc_en = "
+          << (fp32DestAccEn.getValue() ? "true" : "false");
+    }
+    // packer_l1_acc
+    if (auto packerL1Acc = attr.getPackerL1Acc()) {
+      if (!first) {
+        rso << ", ";
+      }
+      first = false;
+      rso << ".packer_l1_acc = " << (packerL1Acc.getValue() ? "true" : "false");
+    }
+    // dst_full_sync_en
+    if (auto dstFullSyncEn = attr.getDstFullSyncEn()) {
+      if (!first) {
+        rso << ", ";
+      }
+      rso << ".dst_full_sync_en = "
+          << (dstFullSyncEn.getValue() ? "true" : "false");
+    }
+
+    rso << "}";
+    return buf;
   }
 };
 
@@ -1417,6 +1530,11 @@ struct EmitCTypeConverter<::ttnn::operations::conv::conv2d::Conv2dConfig> {
           << EmitCTypeConverter<bool>::convert(attr.getReallocateHaloOutput());
       firstElement = false;
     }
+    if (attr.getConfigTensorsInDram()) {
+      rso << (firstElement ? "" : ", ") << ".config_tensors_in_dram = "
+          << EmitCTypeConverter<bool>::convert(attr.getConfigTensorsInDram());
+      firstElement = false;
+    }
     if (attr.getActBlockHOverride()) {
       rso << (firstElement ? "" : ", ") << ".act_block_h_override = "
           << EmitCTypeConverter<uint32_t>::convert(
@@ -1471,11 +1589,6 @@ struct EmitCTypeConverter<::ttnn::operations::conv::conv2d::Conv2dConfig> {
       rso << (firstElement ? "" : ", ") << ".enable_weights_double_buffer = "
           << EmitCTypeConverter<bool>::convert(
                  attr.getEnableWeightsDoubleBuffer());
-      firstElement = false;
-    }
-    if (attr.getInPlace()) {
-      rso << (firstElement ? "" : ", ") << ".in_place = "
-          << EmitCTypeConverter<bool>::convert(attr.getInPlace());
       firstElement = false;
     }
     if (attr.getEnableKernelStrideFolding()) {
@@ -1685,8 +1798,17 @@ public:
     }
   }
 
+  // Emits std::nullopt. If TargetTy is specified, emits a typed empty optional
+  // (e.g., `std::optional<T>{}`) instead of bare `std::nullopt`. This is
+  // necessary for tt-metal APIs that use C++20 concepts/constraints where
+  // template deduction fails with bare `std::nullopt_t`.
+  template <typename TargetTy = void>
   mlir::Attribute emit(std::nullopt_t) {
-    return rewriter.getType<emitc::OpaqueAttr>(TypeNameV<std::nullopt_t>);
+    if constexpr (std::is_void_v<TargetTy>) {
+      return rewriter.getType<emitc::OpaqueAttr>(TypeNameV<std::nullopt_t>);
+    } else {
+      return rewriter.getType<emitc::OpaqueAttr>(TypeNameV<TargetTy> + "{}");
+    }
   }
 
   // The `val` should be either an operand of the current source operation, in
@@ -1748,6 +1870,55 @@ public:
     code += ")";
 
     return rewriter.getAttr<emitc::OpaqueAttr>(code);
+  }
+
+  mlir::Attribute emitConv3dConfig(
+      std::optional<mlir::tt::ttnn::Conv3dConfigAttr> conv3dConfig =
+          std::nullopt) {
+    std::string buf;
+    llvm::raw_string_ostream rso(buf);
+
+    // Create config with default values and override only the fields that
+    // remain in the new Conv3dConfig struct
+    rso << "[&]() { ";
+    rso << "auto config = "
+           "::ttnn::experimental::prim::Conv3dConfig(); ";
+
+    // Apply Conv3dConfigAttr overrides if provided
+    if (conv3dConfig.has_value()) {
+      if (conv3dConfig->getWeightsDtype()) {
+        rso << "config.weights_dtype = ";
+        rso << EmitCTypeConverter<::ttnn::DataType>::convert(
+            *conv3dConfig->getWeightsDtype());
+        rso << "; ";
+      }
+      if (conv3dConfig->getTOutBlock()) {
+        rso << "config.T_out_block = " << *conv3dConfig->getTOutBlock() << "; ";
+      }
+      if (conv3dConfig->getWOutBlock()) {
+        rso << "config.W_out_block = " << *conv3dConfig->getWOutBlock() << "; ";
+      }
+      if (conv3dConfig->getHOutBlock()) {
+        rso << "config.H_out_block = " << *conv3dConfig->getHOutBlock() << "; ";
+      }
+      if (conv3dConfig->getCOutBlock()) {
+        rso << "config.C_out_block = " << *conv3dConfig->getCOutBlock() << "; ";
+      }
+      if (conv3dConfig->getCInBlock()) {
+        rso << "config.C_in_block = " << *conv3dConfig->getCInBlock() << "; ";
+      }
+      if (conv3dConfig->getComputeWithStorageGridSize()) {
+        auto gridAttr = *conv3dConfig->getComputeWithStorageGridSize();
+        rso << "config.compute_with_storage_grid_size = "
+               "tt::tt_metal::CoreCoord{"
+            << gridAttr.getShape()[0] << ", " << gridAttr.getShape()[1]
+            << "}; ";
+      }
+    }
+
+    rso << "return config; }()";
+
+    return rewriter.getAttr<emitc::OpaqueAttr>(rso.str());
   }
 
   template <typename TargetTy = void>
@@ -2046,6 +2217,58 @@ public:
                                              deviceAttr.getWorkerGrid()));
 
     return emit(memoryConfigAttr);
+  }
+
+  // Creates MeshShape code from integer attributes.
+  std::string
+  createMeshShapeCode(llvm::ArrayRef<mlir::IntegerAttr> meshShapeOverride) {
+    if (meshShapeOverride.empty()) {
+      return "";
+    }
+    std::string meshShapeCode = std::string("::ttnn::distributed::MeshShape({");
+    llvm::raw_string_ostream os(meshShapeCode);
+    llvm::SmallVector<uint32_t> dims;
+    for (const auto &intAttr : meshShapeOverride) {
+      dims.push_back(intAttr.getValue().getZExtValue());
+    }
+    llvm::interleaveComma(dims, os);
+    os << "})";
+    return os.str();
+  }
+
+  // Converts raw pointer to reference. Only works for raw pointers, not smart
+  // pointers.
+  mlir::Value dereferenceToRef(mlir::Value ptrValue,
+                               const std::string &refTypeName) {
+    return rewriter
+        .create<emitc::ApplyOp>(
+            op.getLoc(),
+            emitc::OpaqueType::get(rewriter.getContext(), refTypeName), "*",
+            ptrValue)
+        .getResult();
+  }
+
+  // Converts unique_ptr<T> to T&. Uses VerbatimOp since ApplyOp doesn't support
+  // unique_ptr.
+  mlir::Value dereferenceUniquePtr(mlir::Value uniquePtrValue,
+                                   const std::string &refTypeName) {
+    // Generate variable name
+    std::string ssaName;
+    llvm::raw_string_ostream os(ssaName);
+    mlir::OpPrintingFlags flags;
+    uniquePtrValue.printAsOperand(os, flags);
+    os.flush();
+    std::string varName = "ref_" + ssaName.substr(1);
+
+    // Create reference variable
+    auto refType = emitc::OpaqueType::get(rewriter.getContext(), refTypeName);
+    std::string verbatimCode = "auto& " + varName + " = *{};";
+    rewriter.create<emitc::VerbatimOp>(
+        op.getLoc(), rewriter.getStringAttr(verbatimCode),
+        llvm::SmallVector<mlir::Value>{uniquePtrValue});
+
+    return rewriter.create<emitc::LiteralOp>(op.getLoc(), refType, varName)
+        .getResult();
   }
 
 private:
