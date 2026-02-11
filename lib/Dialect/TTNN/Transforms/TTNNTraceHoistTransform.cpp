@@ -13,6 +13,7 @@
 #include "ttmlir/FunctionTypes.h"
 #include "ttmlir/Utils.h"
 #include <atomic>
+#include <mlir/IR/BuiltinTypes.h>
 
 namespace mlir::tt::ttnn {
 #define GEN_PASS_DEF_TTNNTRACEHOISTTRANSFORM
@@ -77,31 +78,16 @@ private:
     return executeTraceFuncName;
   }
 
-  bool isConstantOrParameter(func::FuncOp op, size_t argIndex) {
-    auto argAttrDict = op.getArgAttrDict(argIndex);
-    if (argAttrDict && argAttrDict.contains(ttcore::ArgumentTypeAttr::name)) {
-      Attribute attr = argAttrDict.get(ttcore::ArgumentTypeAttr::name);
-      auto argTypeAttr = mlir::cast<ttcore::ArgumentTypeAttr>(attr);
-      ttcore::ArgumentType argType = argTypeAttr.getValue();
-      if (argType == ttcore::ArgumentType::Constant ||
-          argType == ttcore::ArgumentType::Parameter) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  // KV cache tensors are device-native and updated in-place by cache
-  // operations. They should not get empty slots allocated or be round-tripped
-  // through host during trace capture.
-  bool isKVCache(func::FuncOp op, size_t argIndex) {
-    return op.getArgAttr(argIndex, ttcore::g_kvCacheAttrName) != nullptr;
-  }
-
-  // Returns true if the argument should be used directly without allocating an
-  // empty slot or transferring through host during trace capture.
-  bool shouldUseArgDirectly(func::FuncOp op, size_t argIndex) {
-    return isConstantOrParameter(op, argIndex) || isKVCache(op, argIndex);
+  // Returns true if the argument should remain on device during trace capture.
+  // These arguments (constants, parameters, and KV cache tensors) are persisted
+  // on device and used directly without creating temporary slots or
+  // transferring through system memory. This avoids unnecessary data movement
+  // for:
+  // - Constants/parameters: Already on device and immutable
+  // - KV cache tensors: Device-native and updated in-place by cache operations
+  bool shouldKeepArgOnDevice(func::FuncOp op, size_t argIndex) {
+    return ttcore::isConstantOrParameterArgumentType(op, argIndex) ||
+           ttcore::isKVCacheArgument(op, argIndex);
   }
 
   // Collect all inputs and outputs outside the operation set to hoist
@@ -311,10 +297,50 @@ private:
                               traceFuncName);
     }
 
-    // Input types will match the trace function
+    // For trace, input types must be on host (system memory).
     llvm::SmallVector<mlir::Type> inputTypes;
-    for (mlir::Value input : traceFunc.getArguments()) {
-      inputTypes.push_back(input.getType());
+    llvm::SmallVector<mlir::Type> traceInputSlotTypes;
+    for (size_t i = 0; i < traceFunc.getNumArguments(); i++) {
+      mlir::Value traceFuncArg = traceFunc.getArgument(i);
+
+      RankedTensorType originalRankedTensorType =
+          mlir::cast<RankedTensorType>(traceFuncArg.getType());
+      TTNNLayoutAttr originalLayoutAttr =
+          mlir::cast<TTNNLayoutAttr>(originalRankedTensorType.getEncoding());
+
+      // Constants/parameters must be on device and they are already persisted
+      // trace input slots.
+      if (shouldKeepArgOnDevice(traceFunc, i)) {
+        assert(originalLayoutAttr.getBufferType() == ttnn::BufferType::DRAM &&
+               "Constant/parameter arguments must be on device memory.");
+        inputTypes.push_back(traceFuncArg.getType());
+        traceInputSlotTypes.push_back(traceFuncArg.getType());
+        continue;
+      }
+
+      // Input arguments must be on host, hence we need to create new types with
+      // system memory for the trace function inputs, and create //
+      // corresponding device types for the trace input slots.
+      TTNNLayoutAttr inputArgHostLayoutAttr =
+          originalLayoutAttr.withBufferType(BufferType::SystemMemory);
+      RankedTensorType inputArgType = utils::RankedTensorTypeFactory::create(
+          originalRankedTensorType, inputArgHostLayoutAttr);
+
+      inputTypes.push_back(inputArgType);
+
+      // Create the new layout attribute with the DRAM/Interleaved for
+      // traceInputSlotTypes.
+      TTNNLayoutAttr dramTraceInputSlotLayoutAttr =
+          originalLayoutAttr.withBufferType(BufferType::DRAM)
+              .withMemoryLayout(TensorMemoryLayout::Interleaved);
+
+      // Create the new output result type with the updated data type and
+      // layout.
+      RankedTensorType dramTraceInputSlotType =
+          utils::RankedTensorTypeFactory::create(originalRankedTensorType,
+                                                 dramTraceInputSlotLayoutAttr);
+      traceInputSlotTypes.push_back(
+          dramTraceInputSlotType); // Store original for slots
     }
 
     // output types are: traceId, actual outputs, trace input slots, trace
@@ -323,14 +349,17 @@ private:
 
     outputTypes.push_back(utils::getTraceIdType(context));
 
+    // Original output types for actual outputs
     for (mlir::Type outputType : traceFunc.getFunctionType().getResults()) {
       outputTypes.push_back(outputType);
     }
 
-    for (mlir::Value input : traceFunc.getArguments()) {
-      outputTypes.push_back(input.getType());
+    // Device type for trace input slots
+    for (mlir::Type traceInputSlotType : traceInputSlotTypes) {
+      outputTypes.push_back(traceInputSlotType);
     }
 
+    // Device type for trace output slots
     for (mlir::Type outputType : traceFunc.getFunctionType().getResults()) {
       outputTypes.push_back(outputType);
     }
@@ -363,27 +392,27 @@ private:
         utils::getOrInsertDevice(rewriter, runAndCaptureTraceFuncEntryBlock);
     auto device = ttcore::lookupDevice(deviceOp);
 
-    // allocate input slots
-    llvm::SmallVector<mlir::Value> inputSlots;
+    // Allocate trace input slots on device (using original device types).
+    llvm::SmallVector<mlir::Value> traceInputSlots;
     for (size_t i = 0; i < runAndCaptureTraceFunc.getNumArguments(); i++) {
-      mlir::Type inputType = inputTypes[i];
-      if (!mlir::isa<RankedTensorType>(inputType)) {
-        return runAndCaptureTraceFunc.emitError(
-            "Input type must be a ranked tensor type");
-      }
-
-      // Don't create empty slots for constants/parameters/kv_cache.
-      // These are used directly without host round-trip.
-      if (shouldUseArgDirectly(runAndCaptureTraceFunc, i)) {
-        inputSlots.push_back(runAndCaptureTraceFunc.getArgument(i));
+      // Constants/parameters are already on device and they are persisted trace
+      // input slots, so we can just use the input arguments directly without
+      // creating new slots.
+      if (shouldKeepArgOnDevice(traceFunc, i)) {
+        traceInputSlots.push_back(runAndCaptureTraceFunc.getArgument(i));
         continue;
       }
 
-      RankedTensorType inputTensorType =
-          mlir::cast<RankedTensorType>(inputType);
+      // For input arguments, we need to create new trace input slots on device
+      // and copy the data from host to device, hence, we are creating a new
+      // device empty tensor for the trace input slot.
+      mlir::Type traceInputSlotType = traceInputSlotTypes[i];
+
+      RankedTensorType deviceTensorType =
+          mlir::cast<RankedTensorType>(traceInputSlotType);
 
       ttnn::TTNNLayoutAttr ttnnLayoutAttr =
-          mlir::cast<ttnn::TTNNLayoutAttr>(inputTensorType.getEncoding());
+          mlir::cast<ttnn::TTNNLayoutAttr>(deviceTensorType.getEncoding());
       ttnn::MemoryConfigAttr memoryConfigAttr = ttnn::MemoryConfigAttr::get(
           context, ttnnLayoutAttr.getMemLayout(),
           ttnn::BufferTypeAttr::get(context, ttnnLayoutAttr.getBufferType()),
@@ -391,48 +420,46 @@ private:
                                          device.getWorkerGrid()));
 
       auto emptyOp = builder.create<ttnn::EmptyOp>(
-          runAndCaptureTraceFunc.getLoc(), inputTensorType, deviceOp,
-          ttnn::ShapeAttr::get(context, inputTensorType.getShape()),
+          runAndCaptureTraceFunc.getLoc(), deviceTensorType, deviceOp,
+          ttnn::ShapeAttr::get(context, deviceTensorType.getShape()),
           ttcore::DataTypeAttr::get(context, ttnnLayoutAttr.getDataType()),
           ttnn::LayoutAttr::get(context, ttnnLayoutAttr.getLayout()),
           memoryConfigAttr);
 
-      inputSlots.push_back(emptyOp.getResult());
+      traceInputSlots.push_back(emptyOp.getResult());
     }
 
-    // move inputs to host and copy into input slots
-    for (size_t i = 0; i < inputSlots.size(); i++) {
-      // Skip inputs that are constants/parameters/kv_cache
-      if (shouldUseArgDirectly(runAndCaptureTraceFunc, i)) {
+    // Copy inputs (already on host) directly into input trace device slots.
+    for (size_t i = 0; i < traceInputSlots.size(); i++) {
+      // Skip copy for constant/parameter arguments since they are already on
+      // device and they are persisted trace input slots.
+      if (shouldKeepArgOnDevice(traceFunc, i)) {
         continue;
       }
-      mlir::Value input = runAndCaptureTraceFunc.getArgument(i);
-      RankedTensorType currentInputType =
-          mlir::cast<RankedTensorType>(input.getType());
-      RankedTensorType newResultType = utils::RankedTensorTypeFactory::create(
-          currentInputType, ttnn::BufferType::SystemMemory);
 
-      auto fromDeviceOp = builder.create<ttnn::FromDeviceOp>(
-          runAndCaptureTraceFunc.getLoc(), newResultType, input);
+      // Input is on host (system memory), write it to input trace device slot.
+      mlir::Value input = runAndCaptureTraceFunc.getArgument(i);
 
       builder.create<ttnn::WriteTensorOp>(runAndCaptureTraceFunc.getLoc(),
-                                          fromDeviceOp, inputSlots[i],
+                                          input, traceInputSlots[i],
                                           /*blocking=*/false, /*cq_id=*/0);
     }
 
-    // call the trace function on the input slots
+    // Call the trace function on the input slots.
     auto traceFuncCall = builder.create<func::CallOp>(
-        runAndCaptureTraceFunc.getLoc(), traceFunc, inputSlots);
+        runAndCaptureTraceFunc.getLoc(), traceFunc, traceInputSlots);
 
-    // now, we can capture the trace
+    // Start capturing the trace
     auto beginTraceCaptureOp = builder.create<ttnn::BeginTraceCaptureOp>(
         runAndCaptureTraceFunc.getLoc(), utils::getTraceIdType(context),
         deviceOp,
         /*cq_id=*/0);
 
+    // Execute the trace on device and capture it.
     auto captureTraceCall = builder.create<func::CallOp>(
-        runAndCaptureTraceFunc.getLoc(), traceFunc, inputSlots);
+        runAndCaptureTraceFunc.getLoc(), traceFunc, traceInputSlots);
 
+    // Complete the trace capture.
     builder.create<ttnn::EndTraceCaptureOp>(runAndCaptureTraceFunc.getLoc(),
                                             deviceOp, beginTraceCaptureOp,
                                             /*cq_id=*/0);
@@ -444,7 +471,7 @@ private:
     for (mlir::Value output : traceFuncCall.getResults()) {
       returnValues.push_back(output);
     }
-    for (mlir::Value inputSlot : inputSlots) {
+    for (mlir::Value inputSlot : traceInputSlots) {
       returnValues.push_back(inputSlot);
     }
     for (mlir::Value outputSlot : captureTraceCall.getResults()) {
@@ -505,6 +532,121 @@ private:
     return mlir::success();
   }
 
+  mlir::LogicalResult mergeToLayoutOpsWithFuncArgs(func::FuncOp funcOp) {
+    // Only process forward device functions
+    auto funcType = ttmlir::utils::getFunctionType(funcOp);
+    if (!funcType || *funcType != ttmlir::utils::FunctionType::ForwardDevice) {
+      return mlir::success();
+    }
+
+    mlir::OpBuilder builder(&this->getContext());
+    mlir::IRRewriter rewriter(builder);
+
+    bool hasChanges = false;
+    auto &entryBlock = funcOp.getBlocks().front();
+    llvm::SmallVector<mlir::Type> newInputTypes;
+    llvm::SmallVector<mlir::Operation *> opsToErase;
+    llvm::SmallVector<std::pair<ttnn::MeshShardOp, mlir::Type>>
+        meshShardsToUpdate;
+
+    // Collect all function arguments and check if they have ToLayoutOp users.
+    for (size_t argIdx = 0; argIdx < funcOp.getNumArguments(); argIdx++) {
+      BlockArgument arg = funcOp.getArgument(argIdx);
+      mlir::Type currentType = arg.getType();
+
+      // First check for direct ToLayoutOp.
+      ttnn::ToLayoutOp layoutOp = nullptr;
+      ttnn::MeshShardOp meshShardOp = nullptr;
+
+      // Check if argument has only one use.
+      if (arg.hasOneUse()) {
+        auto *user = *arg.getUsers().begin();
+
+        // Check if it's a direct ToLayoutOp.
+        if (auto directLayoutOp = mlir::dyn_cast<ttnn::ToLayoutOp>(user)) {
+          layoutOp = directLayoutOp;
+        }
+        // Check if it's a MeshShardOp that leads to ToLayoutOp.
+        else if (auto meshShard = mlir::dyn_cast<ttnn::MeshShardOp>(user)) {
+          meshShardOp = meshShard;
+          // Check if mesh_shard has a single use and it's a ToLayoutOp.
+          if (meshShard.getResult().hasOneUse()) {
+            auto *meshUser = *meshShard.getResult().getUsers().begin();
+            if (auto toLayout = mlir::dyn_cast<ttnn::ToLayoutOp>(meshUser)) {
+              layoutOp = toLayout;
+            }
+          }
+        }
+      }
+
+      if (!layoutOp) {
+        newInputTypes.push_back(currentType);
+        continue;
+      }
+
+      // Get the target type from the ToLayoutOp.
+      auto targetType = layoutOp.getResult().getType();
+
+      if (meshShardOp) {
+        // We need to update the function argument type and the mesh_shard
+        // operation. The new input type should match the layout after
+        // ToLayoutOp.
+        auto tensorType = mlir::cast<RankedTensorType>(currentType);
+        auto targetTensorType = mlir::cast<RankedTensorType>(targetType);
+
+        // Create new type for function argument with the target layout
+        // but keeping the original shape (before mesh_shard).
+        auto newArgType = RankedTensorType::get(
+            tensorType.getShape(), targetTensorType.getElementType(),
+            targetTensorType.getEncoding());
+
+        newInputTypes.push_back(newArgType);
+
+        // Store mesh_shard to update its result type later
+        meshShardsToUpdate.push_back({meshShardOp, targetType});
+
+        // Replace ToLayoutOp uses with mesh_shard output
+        layoutOp.getResult().replaceAllUsesWith(meshShardOp.getResult());
+        opsToErase.push_back(layoutOp);
+      } else {
+        // Direct ToLayoutOp case (original logic)
+        newInputTypes.push_back(targetType);
+
+        // Replace all uses of ToLayoutOp with the function argument
+        layoutOp.getResult().replaceAllUsesWith(arg);
+        opsToErase.push_back(layoutOp);
+      }
+
+      hasChanges = true;
+    }
+
+    if (hasChanges) {
+      // Update function signature
+      auto funcType = funcOp.getFunctionType();
+      auto newFuncType =
+          builder.getFunctionType(newInputTypes, funcType.getResults());
+      funcOp.setFunctionType(newFuncType);
+
+      // Update block argument types
+      for (size_t i = 0; i < newInputTypes.size(); i++) {
+        entryBlock.getArgument(i).setType(newInputTypes[i]);
+      }
+
+      // Update mesh_shard operations' result types
+      for (auto &[meshShardOp, newResultType] : meshShardsToUpdate) {
+        meshShardOp.getResult().setType(
+            mlir::cast<RankedTensorType>(newResultType));
+      }
+
+      // Erase the ToLayoutOps
+      for (auto op : opsToErase) {
+        rewriter.eraseOp(op);
+      }
+    }
+
+    return mlir::success();
+  }
+
   mlir::LogicalResult
   insertCaptureOrExecuteTraceOp(func::FuncOp funcOp,
                                 llvm::ArrayRef<Operation *> opsToHoist,
@@ -555,9 +697,69 @@ private:
 
     auto device = utils::getOrInsertDevice(rewriter, firstOp);
 
+    // Convert inputs to match capture function signature
+    llvm::SmallVector<mlir::Value> captureOrExecuteTraceOpInputs;
+
+    for (size_t i = 0; i < inputs.size(); i++) {
+      mlir::Value input = inputs[i];
+      if (!mlir::isa<RankedTensorType>(input.getType())) {
+        captureOrExecuteTraceOpInputs.push_back(input);
+        continue;
+      }
+
+      // Check if this is a constant/parameter that should remain on device
+      bool isConstant = false;
+      if (mlir::isa<mlir::BlockArgument>(input)) {
+        auto arg = mlir::cast<mlir::BlockArgument>(input);
+        if (auto funcOp =
+                mlir::dyn_cast<func::FuncOp>(arg.getOwner()->getParentOp())) {
+          isConstant = shouldKeepArgOnDevice(funcOp, arg.getArgNumber());
+        }
+      } else if (auto result = mlir::dyn_cast<mlir::OpResult>(input)) {
+        // Check if it's from a load_cached op (constant evaluation result)
+        isConstant =
+            mlir::isa<mlir::tt::ttcore::LoadCachedOp>(result.getDefiningOp());
+      }
+
+      RankedTensorType tensorType =
+          mlir::cast<RankedTensorType>(input.getType());
+      auto layout = mlir::cast<ttnn::TTNNLayoutAttr>(tensorType.getEncoding());
+
+      // Constants must be on device, they can be captured directly without
+      // needing to move them to system memory.
+      if (isConstant) {
+        assert(layout.getBufferType() == ttnn::BufferType::DRAM &&
+               "Constant/parameter inputs must be on device.");
+        captureOrExecuteTraceOpInputs.push_back(input);
+      }
+      // For inputs, convert them to system memory if needed
+      else if (layout.getBufferType() != ttnn::BufferType::SystemMemory) {
+        // Convert to system memory using ToLayoutOp
+        RankedTensorType systemMemoryType =
+            utils::RankedTensorTypeFactory::create(
+                tensorType, ttnn::BufferType::SystemMemory);
+
+        // Create memory config for system memory
+        auto memoryConfigAttr = ttnn::MemoryConfigAttr::get(
+            context, nullptr,
+            ttnn::BufferTypeAttr::get(context, ttnn::BufferType::SystemMemory),
+            /*shard_spec=*/nullptr);
+
+        auto toLayoutOp = builder.create<ttnn::ToLayoutOp>(
+            funcOp.getLoc(), systemMemoryType, input,
+            /*layout=*/LayoutAttr::get(context, layout.getLayout()),
+            /*dtype=*/ttcore::DataTypeAttr::get(context, layout.getDataType()),
+            /*memory_config=*/memoryConfigAttr);
+        captureOrExecuteTraceOpInputs.push_back(toLayoutOp.getResult());
+      } else {
+        // Already on system memory
+        captureOrExecuteTraceOpInputs.push_back(input);
+      }
+    }
+
     auto traceOp = builder.create<ttnn::CaptureOrExecuteTraceOp>(
         funcOp.getLoc(), outputTypes, device, captureTraceSymbolAttr,
-        executeTraceSymbolAttr, inputs);
+        executeTraceSymbolAttr, captureOrExecuteTraceOpInputs);
 
     // Replace uses of original outputs with the output of the trace op function
     for (size_t i = 0; i < outputs.size(); i++) {
@@ -664,7 +866,17 @@ private:
       return mlir::success();
     }
 
-    return performHoistTransform(funcOp, opsToHoist);
+    // Perform the hoist transform
+    mlir::LogicalResult result = performHoistTransform(funcOp, opsToHoist);
+    if (failed(result)) {
+      return result;
+    }
+
+    if (failed(mergeToLayoutOpsWithFuncArgs(funcOp))) {
+      return result;
+    }
+
+    return mlir::success();
   }
 };
 } // namespace mlir::tt::ttnn

@@ -2642,6 +2642,31 @@ createOp(FlatbufferObjectCache &cache, CaptureOrExecuteTraceOp op,
                                     /*local_shape*/ std::nullopt));
   }
 
+  // Extract constant input information from the capture function.
+  std::vector<uint8_t> constantInputMask;
+  mlir::ModuleOp moduleOp = op->getParentOfType<mlir::ModuleOp>();
+  mlir::func::FuncOp captureFunc =
+      mlir::SymbolTable::lookupNearestSymbolFrom<mlir::func::FuncOp>(
+          moduleOp, op.getCaptureCalleeAttr());
+
+  // Check each argument of the capture function for constant attribute.
+  for (size_t i = 0; i < captureFunc.getNumArguments(); ++i) {
+    uint8_t isConstant = 0;
+    if (auto argAttr = captureFunc.getArgAttr(
+            i, mlir::tt::ttcore::ArgumentTypeAttr::name)) {
+      if (auto argTypeAttr =
+              mlir::dyn_cast<mlir::tt::ttcore::ArgumentTypeAttr>(argAttr)) {
+        isConstant = (argTypeAttr.getValue() ==
+                          mlir::tt::ttcore::ArgumentType::Constant ||
+                      argTypeAttr.getValue() ==
+                          mlir::tt::ttcore::ArgumentType::Parameter)
+                         ? 1
+                         : 0;
+      }
+    }
+    constantInputMask.push_back(isConstant);
+  }
+
   auto captureIt = programIndexMap.find(op.getCaptureCallee().str());
   assert(captureIt != programIndexMap.end() &&
          "Program name not found in program index map!");
@@ -2654,7 +2679,7 @@ createOp(FlatbufferObjectCache &cache, CaptureOrExecuteTraceOp op,
 
   return ::tt::target::ttnn::CreateCaptureOrExecuteTraceOpDirect(
       *cache.fbb, cache.at<::tt::target::DeviceRef>(device), captureProgramIdx,
-      executeProgramIdx, &inputs, &outputs);
+      executeProgramIdx, &inputs, &outputs, &constantInputMask);
 }
 
 ::flatbuffers::Offset<::tt::target::ttnn::ConcatenateHeadsOp>
